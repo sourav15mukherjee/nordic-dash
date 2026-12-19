@@ -422,7 +422,7 @@ const NUM_SEGMENTS = 14;
 const BASE_SPEED = 22;
 const MAX_SPEED = 43;
 const GRAVITY = -44;
-const JUMP_VEL = 16.0;
+const JUMP_VEL = 16.8;
 
 const OUTFITS = [
   { id: 'classic', name: 'Yule Tomte',   cost: 0,   tunic: '#216e7d', hat: '#bf2e2e' },
@@ -2323,7 +2323,9 @@ function animate() {
         checkMissions();
       }
 
-      if (Math.abs(worldZ) < 0.78 && dxObs < 0.96) {
+      const zFront = obs.kind === 'low' ? -0.46 : -0.72;
+      const zBack  = obs.kind === 'low' ?  0.42 :  0.65;
+      if (worldZ > zFront && worldZ < zBack && dxObs < 0.94) {
         if (ride && ride.id === 'sleigh') continue;
         if (ride && ride.id === 'reindeer') {
           obs.smashed = true; obs.mesh.visible = false; state.smashes++; state.score += 150 * mult; state.shake = 0.34; state.hitstopTimer = 0.03;
@@ -2339,8 +2341,8 @@ function animate() {
         if (state.shieldTimer > 0) {
           obs.smashed = true; obs.mesh.visible = false; spawnBurst(new THREE.Vector3(LANES[obs.lane], 1.0, 0), 0xffd978, 10); continue;
         }
-        const clearedLow = (obs.kind === 'low' && state.y > 0.76);
-        const clearedHigh = (obs.kind === 'high' && state.slideTimer > 0 && state.y < 0.35);
+        const clearedLow = (obs.kind === 'low' && state.y > 0.48);
+        const clearedHigh = (obs.kind === 'high' && ((state.slideTimer > 0 && state.y < 0.42) || state.y > 2.35));
         if (!clearedLow && !clearedHigh) {
           // Forgiving Side-Graze Stumble if switching laterally into an obstacle!
           if (dxObs > 0.60 && state.stumbleTimer <= 0) {
