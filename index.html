@@ -36,6 +36,19 @@
   #fx-overlay.blessing-glow { box-shadow: inset 0 0 115px rgba(52, 232, 158, 0.36); }
   #fx-overlay.shield-glow { box-shadow: inset 0 0 100px rgba(255, 217, 120, 0.44); }
   #fx-overlay.stumble-glow { box-shadow: inset 0 0 120px rgba(255, 72, 72, 0.55); }
+  #fx-overlay.fever-glow { box-shadow: inset 0 0 140px rgba(45, 255, 196, 0.52); }
+
+  /* Aurora Overdrive Meter */
+  .aurora-wrap {
+    margin-top: 8px; width: 240px;
+    background: var(--glass-bg); backdrop-filter: blur(12px);
+    border: 1px solid rgba(110, 247, 255, 0.35); border-radius: 12px;
+    padding: 6px 10px; box-shadow: 0 6px 20px rgba(0,0,0,0.32);
+  }
+  .aurora-row { display: flex; justify-content: space-between; font-size: 0.65rem; font-weight: 900; letter-spacing: 0.1em; text-transform: uppercase; color: #88ffd0; margin-bottom: 4px; }
+  .aurora-track { width: 100%; height: 6px; border-radius: 999px; background: rgba(255,255,255,0.14); overflow: hidden; }
+  .aurora-fill { height: 100%; width: 0%; border-radius: 999px; background: linear-gradient(90deg, #22ffaa, #38e8ff, #c084fc); transition: width 0.12s linear; }
+  .aurora-wrap.active { border-color: #34e89e; box-shadow: 0 0 22px rgba(52, 232, 158, 0.55); }
 
   #speed-lines {
     position: fixed; inset: 0; pointer-events: none; z-index: 6; opacity: 0;
@@ -309,11 +322,17 @@
 <!-- HUD -->
 <div id="hud">
   <div class="hud-top">
-    <div class="hud-panel">
-      <div class="stat"><span class="stat-label">Score</span><span class="stat-value gold" id="hud-score">0</span></div>
-      <div class="stat"><span class="stat-label">Distance</span><span class="stat-value" id="hud-dist">0m</span></div>
-      <div class="stat"><span class="stat-label">Bells</span><span class="stat-value" id="hud-bells">0</span></div>
-      <div class="mult-badge" id="hud-mult">1x</div>
+    <div>
+      <div class="hud-panel">
+        <div class="stat"><span class="stat-label">Score</span><span class="stat-value gold" id="hud-score">0</span></div>
+        <div class="stat"><span class="stat-label">Distance</span><span class="stat-value" id="hud-dist">0m</span></div>
+        <div class="stat"><span class="stat-label">Bells</span><span class="stat-value" id="hud-bells">0</span></div>
+        <div class="mult-badge" id="hud-mult">1x</div>
+      </div>
+      <div class="aurora-wrap" id="aurora-wrap">
+        <div class="aurora-row"><span id="aurora-label">✦ Aurora Overdrive</span><span id="aurora-pct">0%</span></div>
+        <div class="aurora-track"><div class="aurora-fill" id="aurora-fill"></div></div>
+      </div>
     </div>
     <div class="hud-controls">
       <span class="shield-pill" id="hud-secondwind">🛡️ Shield Ready</span>
@@ -538,8 +557,21 @@ const state = {
   windCooldown: 3.0,
   windDir: 0,
   windForceTimer: 0,
-  shake: 0
+  shake: 0,
+  // Spectacle & Addiction Pack state
+  auroraCharge: 0,
+  feverTimer: 0,
+  startSwoop: 0,
+  nextMilestoneIdx: 0,
+  stepSide: 1,
+  stepDistAccum: 0
 };
+const MILESTONES = [
+  { dist: 250,  rank: 'SNOW SCOUT',      reward: 15 },
+  { dist: 500,  rank: 'FJORD RUNNER',    reward: 30 },
+  { dist: 1000, rank: 'AURORA CHAMPION', reward: 60 },
+  { dist: 2000, rank: 'YULE LEGEND',     reward: 120 }
+];
 
 /* ============================================================================
    2. SOOTHING NORDIC AMBIENT SOUND ENGINE
@@ -659,11 +691,15 @@ class SoothingSoundEngine {
       this.padTimer = setTimeout(padLoop, 4600);
     };
     const pianoLoop = () => {
-      if (state.mode === 'playing' && Math.random() < 0.75) {
+      if (state.mode === 'playing' && Math.random() < 0.78) {
         const note = this.melodyPool[Math.floor(Math.random() * this.melodyPool.length)];
-        this.playFeltNote(note, 0.038, 2.2);
+        this.playFeltNote(note, state.feverTimer > 0 ? 0.055 : 0.038, 2.1);
+        // Subtle shimmering high bell pulse during Aurora Overdrive or high speed!
+        if (state.feverTimer > 0 || state.speed > 31) {
+          this.playFeltNote(note + 12, 0.018, 0.45);
+        }
       }
-      const wait = (state.activeRide && state.activeRide.type === 'chaos') ? 950 : (1450 + Math.random() * 1100);
+      const wait = state.feverTimer > 0 ? 680 : ((state.activeRide && state.activeRide.type === 'chaos') ? 920 : (1450 + Math.random() * 1100));
       this.pianoTimer = setTimeout(pianoLoop, wait);
     };
     padLoop(); pianoLoop();
@@ -681,16 +717,18 @@ const sfx = new SoothingSoundEngine();
 ============================================================================ */
 const worldCurveUniforms = {
   uCurveX: { value: 0.0 },
-  uCurveY: { value: 0.00052 }
+  uCurveY: { value: 0.00052 },
+  uSparkleTime: { value: 0.0 }
 };
 
-function applyWorldCurve(mat) {
+function applyWorldCurve(mat, withSnowSparkle = false) {
   if (!mat || mat.userData.curved) return mat;
   mat.userData.curved = true;
   mat.onBeforeCompile = shader => {
     shader.uniforms.uCurveX = worldCurveUniforms.uCurveX;
     shader.uniforms.uCurveY = worldCurveUniforms.uCurveY;
-    shader.vertexShader = 'uniform float uCurveX;\nuniform float uCurveY;\n' + shader.vertexShader;
+    shader.uniforms.uSparkleTime = worldCurveUniforms.uSparkleTime;
+    shader.vertexShader = 'uniform float uCurveX;\nuniform float uCurveY;\n' + (withSnowSparkle ? 'varying vec3 vSnowWorldPos;\n' : '') + shader.vertexShader;
     shader.vertexShader = shader.vertexShader.replace(
       '#include <project_vertex>',
       `
@@ -698,6 +736,7 @@ function applyWorldCurve(mat) {
       #ifdef USE_INSTANCING
         mvPosition = instanceMatrix * mvPosition;
       #endif
+      ${withSnowSparkle ? 'vSnowWorldPos = (modelMatrix * mvPosition).xyz;' : ''}
       mvPosition = modelViewMatrix * mvPosition;
       float curveDz = min(0.0, mvPosition.z);
       float dz2 = curveDz * curveDz;
@@ -706,6 +745,20 @@ function applyWorldCurve(mat) {
       gl_Position = projectionMatrix * mvPosition;
       `
     );
+    if (withSnowSparkle) {
+      shader.fragmentShader = 'uniform float uSparkleTime;\nvarying vec3 vSnowWorldPos;\n' + shader.fragmentShader;
+      shader.fragmentShader = shader.fragmentShader.replace(
+        '#include <dithering_fragment>',
+        `
+        vec2 spCell = floor(vSnowWorldPos.xz * 7.5);
+        float spHash = fract(sin(dot(spCell, vec2(127.1, 311.7))) * 43758.5453);
+        float spTwinkle = pow(max(0.0, sin(uSparkleTime * 4.5 + spHash * 42.0)), 18.0);
+        float spMask = step(0.92, spHash) * spTwinkle * smoothstep(-55.0, -2.0, vSnowWorldPos.z);
+        gl_FragColor.rgb += vec3(0.95, 0.98, 1.0) * spMask * 0.95;
+        #include <dithering_fragment>
+        `
+      );
+    }
   };
   return mat;
 }
@@ -882,6 +935,7 @@ scene.add(fillLight);
 // Polar Twilight + Aurora Borealis Sky Dome
 const skyUniforms = {
   uTime: { value: 0 },
+  uAuroraBoost: { value: 1.0 },
   uTopColor: { value: new THREE.Color(BIOMES[0].skyTop) },
   uMidColor: { value: new THREE.Color(BIOMES[0].skyMid) },
   uHorizonColor: { value: new THREE.Color(BIOMES[0].horizon) },
@@ -891,7 +945,7 @@ const skyMat = new THREE.ShaderMaterial({
   side: THREE.BackSide, depthWrite: false, fog: false, uniforms: skyUniforms,
   vertexShader: `varying vec3 vPos; void main() { vPos = normalize(position); gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }`,
   fragmentShader: `
-    uniform float uTime; uniform vec3 uTopColor; uniform vec3 uMidColor; uniform vec3 uHorizonColor; uniform vec3 uSunColor;
+    uniform float uTime; uniform float uAuroraBoost; uniform vec3 uTopColor; uniform vec3 uMidColor; uniform vec3 uHorizonColor; uniform vec3 uSunColor;
     varying vec3 vPos;
     float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123); }
     void main() {
@@ -916,8 +970,8 @@ const skyMat = new THREE.ShaderMaterial({
       float shim = 0.75 + 0.25 * sin(vPos.x * 18.0 + uTime * 1.4);
       vec3 aur1 = mix(vec3(0.14, 0.98, 0.65), vec3(0.2, 0.85, 1.0), clamp(h * 1.6, 0.0, 1.0));
       vec3 aur2 = mix(vec3(0.28, 0.85, 1.0), vec3(0.72, 0.38, 1.0), clamp((h - 0.3) * 2.1, 0.0, 1.0));
-      col += aur1 * r1 * frontMask * shim * 0.85;
-      col += aur2 * r2 * frontMask * 0.55;
+      col += aur1 * r1 * frontMask * shim * 0.85 * uAuroraBoost;
+      col += aur2 * r2 * frontMask * 0.55 * uAuroraBoost;
       gl_FragColor = vec4(col, 1.0);
     }
   `
@@ -1493,6 +1547,89 @@ function createGiftStack() {
   return g;
 }
 
+// 4 Signature Biome Landmarks!
+function createBiomeLandmark(biomeIdx) {
+  const g = new THREE.Group();
+  if (biomeIdx === 0) {
+    // Giant Illuminated Village Square Christmas Tree!
+    const megaTree = createPineTree(2.15, true);
+    megaTree.position.set(11.8, 0.2, 0);
+    g.add(megaTree);
+  } else if (biomeIdx === 1) {
+    // Twin Glowing Frozen Waterfall Cliffs flanking the Fjord Bridge!
+    [-1, 1].forEach(s => {
+      const cliff = new THREE.Mesh(new THREE.DodecahedronGeometry(6.5, 1), MAT.stone);
+      cliff.scale.set(0.9, 2.1, 0.85); cliff.position.set(s * 14.5, 4.5, 0);
+      const fall = new THREE.Mesh(new THREE.CylinderGeometry(1.1, 1.9, 13.5, 8), MAT.ice);
+      fall.position.set(s * 10.6, 4.2, 0);
+      g.add(cliff, fall);
+    });
+  } else if (biomeIdx === 2) {
+    // Giant Rotating Toy-Gear Windmill beside Santa's Workshop!
+    const tower = new THREE.Mesh(new THREE.CylinderGeometry(1.6, 2.5, 9.5, 8), MAT.cabinRed);
+    tower.position.set(-11.2, 4.75, 0); tower.castShadow = true;
+    const roof = new THREE.Mesh(new THREE.ConeGeometry(2.2, 2.5, 8), MAT.snow);
+    roof.position.set(-11.2, 10.6, 0);
+    const hub = new THREE.Group(); hub.position.set(-9.1, 7.6, 0);
+    for (let i = 0; i < 4; i++) {
+      const blade = new THREE.Mesh(new THREE.BoxGeometry(0.16, 4.2, 0.95), MAT.wood);
+      blade.rotation.x = (i * Math.PI) / 2;
+      blade.position.y = Math.cos(i * Math.PI / 2) * 2.1;
+      blade.position.z = Math.sin(i * Math.PI / 2) * 2.1;
+      hub.add(blade);
+    }
+    const gearRing = new THREE.Mesh(new THREE.TorusGeometry(1.6, 0.18, 8, 16), MAT.gold);
+    gearRing.rotation.y = Math.PI / 2; hub.add(gearRing);
+    g.add(tower, roof, hub);
+    g.userData.spinner = hub;
+  } else {
+    // Towering Glowing Ice-Rune Stonehenge Portal spanning the road!
+    [-1, 1].forEach(s => {
+      const pillar = new THREE.Mesh(new THREE.BoxGeometry(1.5, 9.2, 1.5), MAT.stone);
+      pillar.position.set(s * 6.2, 4.5, 0); pillar.rotation.z = -s * 0.08;
+      const rune = new THREE.Mesh(new THREE.BoxGeometry(0.45, 5.5, 1.62), MAT.runeGlow);
+      rune.position.set(s * 6.2, 4.5, 0);
+      g.add(pillar, rune);
+    });
+    const lintel = new THREE.Mesh(new THREE.BoxGeometry(14.6, 1.45, 1.8), MAT.stone);
+    lintel.position.set(0, 9.2, 0);
+    const crown = new THREE.Mesh(new THREE.OctahedronGeometry(1.15), MAT.runeGlow);
+    crown.position.set(0, 10.7, 0);
+    g.add(lintel, crown);
+    g.userData.spinner = crown;
+  }
+  return g;
+}
+
+// Ski-Jump Ramp & Rolling Giant Snowball Obstacles!
+function createSkiRampMesh() {
+  const g = new THREE.Group();
+  const s = new THREE.Shape();
+  s.moveTo(-1.8, 0); s.lineTo(1.8, 0); s.lineTo(1.8, 1.25); s.quadraticCurveTo(0, 0.42, -1.8, 0);
+  const geo = new THREE.ExtrudeGeometry(s, { depth: 2.1, bevelEnabled: false });
+  geo.translate(0, 0, -1.05); geo.rotateY(Math.PI / 2); // High end toward -Z
+  const ramp = new THREE.Mesh(geo, MAT.snow); ramp.castShadow = true; ramp.receiveShadow = true;
+  const trimL = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.14, 3.6), MAT.lanternGlow); trimL.position.set(-1.05, 0.55, 0); trimL.rotation.x = 0.34;
+  const trimR = trimL.clone(); trimR.position.x = 1.05;
+  g.add(ramp, trimL, trimR);
+  g.userData = { kind: 'ramp', label: 'a ski jump ramp' };
+  return g;
+}
+
+function createRollingSnowballMesh() {
+  const g = new THREE.Group();
+  const ball = new THREE.Mesh(new THREE.IcosahedronGeometry(0.86, 2), MAT.snow);
+  ball.position.y = 0.86; ball.castShadow = true;
+  for (let i = 0; i < 8; i++) {
+    const dot = new THREE.Mesh(new THREE.DodecahedronGeometry(0.11), i % 2 === 0 ? MAT.ice : MAT.darkWood);
+    const phi = Math.acos(1 - 2 * (i + 0.5) / 8), theta = Math.PI * (1 + Math.sqrt(5)) * i;
+    dot.position.setFromSphericalCoords(0.84, phi, theta); ball.add(dot);
+  }
+  g.add(ball);
+  g.userData = { kind: 'rolling_ball', label: 'a runaway giant snowball', ball };
+  return g;
+}
+
 // Physical 3D "Personal Best" Golden Ribbon Arch!
 function createBestArchMesh(bestMeters) {
   const g = new THREE.Group();
@@ -1595,7 +1732,7 @@ function createRidePickupMesh(rideKey) {
    10. POOLED TRACK SEGMENTS & PARTICLE POOLS (Zero GC Stutter!)
 ============================================================================ */
 const segments = [];
-const roadMatSnow = applyWorldCurve(new THREE.MeshStandardMaterial({ map: TEX_SNOW_ROAD, bumpMap: TEX_SNOW_BUMP, bumpScale: 0.05, roughness: 0.74, metalness: 0.05 }));
+const roadMatSnow = applyWorldCurve(new THREE.MeshStandardMaterial({ map: TEX_SNOW_ROAD, bumpMap: TEX_SNOW_BUMP, bumpScale: 0.05, roughness: 0.74, metalness: 0.05 }), true);
 const roadMatBridge = applyWorldCurve(new THREE.MeshStandardMaterial({ map: TEX_WOOD_ALBEDO, bumpMap: TEX_WOOD_BUMP, bumpScale: 0.08, roughness: 0.78 }));
 const fjordWaterMat = applyWorldCurve(new THREE.MeshStandardMaterial({ color: 0x0f5175, roughness: 0.12, metalness: 0.55 }));
 
@@ -1603,7 +1740,14 @@ function populateSegment(seg, biomeIdx, segNumber) {
   while (seg.decor.children.length) seg.decor.remove(seg.decor.children[0]);
   while (seg.items.children.length) seg.items.remove(seg.items.children[0]);
   seg.obstacles = []; seg.bells = []; seg.starRings = []; seg.ridePickup = null;
-  seg.chimneys = []; seg.flags = []; seg.bestArch = null; seg.biomeIdx = biomeIdx;
+  seg.chimneys = []; seg.flags = []; seg.spinners = []; seg.bestArch = null; seg.biomeIdx = biomeIdx;
+
+  // Periodic Signature Biome Landmark (every 6 segments!)
+  if (segNumber >= 4 && segNumber % 6 === 2) {
+    const lm = createBiomeLandmark(biomeIdx);
+    seg.decor.add(lm);
+    if (lm.userData.spinner) seg.spinners.push(lm.userData.spinner);
+  }
 
   if (biomeIdx === 1) {
     seg.road.material = roadMatBridge; seg.sideL.visible = false; seg.sideR.visible = false; seg.water.visible = true;
@@ -1703,14 +1847,40 @@ function spawnGameplayOnSegment(seg, segNumber) {
   const fullTypes = ['snowman', 'tree'], passTypes = ['log', 'gifts_low', 'arch_high'];
   const usedLanes = new Set(); if (rideLane >= 0) usedLanes.add(rideLane);
 
+  // Occasional Ski-Jump Ramp + High Sky Bell Arc!
+  let rampLane = -1;
+  if (!wantRide && segNumber >= 4 && segNumber % 4 === 1 && !(state.activeRide && state.activeRide.id === 'sleigh')) {
+    rampLane = laneOrder.find(l => !usedLanes.has(l));
+    if (rampLane !== undefined) {
+      usedLanes.add(rampLane);
+      const ramp = createSkiRampMesh();
+      ramp.position.set(LANES[rampLane], 0, 2.0);
+      seg.items.add(ramp);
+      seg.obstacles.push({ mesh: ramp, lane: rampLane, zLocal: 2.0, kind: 'ramp', label: 'ski ramp', smashed: false, nearMissed: true });
+      // Spawn elevated parabolic arc of 6 Golden Yule Bells above the jump!
+      for (let k = 0; k < 6; k++) {
+        const bell = createBellMesh();
+        const t = k / 5;
+        bell.position.set(LANES[rampLane], 2.2 + Math.sin(t * Math.PI) * 3.1, -1.2 - k * 2.1);
+        seg.items.add(bell);
+        seg.bells.push({ mesh: bell, lane: rampLane, zLocal: -1.2 - k * 2.1, collected: false });
+      }
+    }
+  }
+
   for (let i = 0; i < numObs; i++) {
     const lane = laneOrder.find(l => !usedLanes.has(l));
     if (lane === undefined) break;
     usedLanes.add(lane);
-    const type = (i === 0 && Math.random() < 0.52)
-      ? fullTypes[Math.floor(Math.random() * fullTypes.length)]
-      : passTypes[Math.floor(Math.random() * passTypes.length)];
-    const mesh = buildObstacleMesh(type);
+    let mesh;
+    if (i === 0 && segNumber >= 5 && Math.random() < 0.22) {
+      mesh = createRollingSnowballMesh();
+    } else {
+      const type = (i === 0 && Math.random() < 0.5)
+        ? fullTypes[Math.floor(Math.random() * fullTypes.length)]
+        : passTypes[Math.floor(Math.random() * passTypes.length)];
+      mesh = buildObstacleMesh(type);
+    }
     const zOff = (i === 1 ? -5.0 : 0);
     mesh.position.set(LANES[lane], 0, zOff);
     seg.items.add(mesh);
@@ -1718,10 +1888,12 @@ function spawnGameplayOnSegment(seg, segNumber) {
   }
 
   const bellLane = laneOrder.find(l => !usedLanes.has(l)) ?? 1;
-  const bellHeight = (state.activeRide && state.activeRide.id === 'sleigh') ? 4.4 : 1.05;
-  for (let b = -2; b <= 2; b++) {
-    const bell = createBellMesh(); bell.position.set(LANES[bellLane], bellHeight, b * 2.6);
-    seg.items.add(bell); seg.bells.push({ mesh: bell, lane: bellLane, zLocal: b * 2.6, collected: false });
+  if (rampLane < 0) {
+    const bellHeight = (state.activeRide && state.activeRide.id === 'sleigh') ? 4.4 : 1.05;
+    for (let b = -2; b <= 2; b++) {
+      const bell = createBellMesh(); bell.position.set(LANES[bellLane], bellHeight, b * 2.6);
+      seg.items.add(bell); seg.bells.push({ mesh: bell, lane: bellLane, zLocal: b * 2.6, collected: false });
+    }
   }
 }
 
@@ -1737,7 +1909,7 @@ for (let i = 0; i < NUM_SEGMENTS; i++) {
   group.add(road, sideL, sideR, water, decor, items);
   group.position.z = -i * SEGMENT_LENGTH;
   scene.add(group);
-  const seg = { group, road, sideL, sideR, water, decor, items, obstacles: [], bells: [], starRings: [], ridePickup: null, chimneys: [], flags: [], bestArch: null, biomeIdx: 0 };
+  const seg = { group, road, sideL, sideR, water, decor, items, obstacles: [], bells: [], starRings: [], ridePickup: null, chimneys: [], flags: [], spinners: [], bestArch: null, biomeIdx: 0 };
   populateSegment(seg, 0, i);
   segments.push(seg);
 }
@@ -1767,6 +1939,23 @@ function spawnSnowPuff(x, y, z, scale = 0.78) {
   p.sprite.scale.setScalar(scale); p.sprite.material.opacity = 0.48; p.sprite.visible = true;
 }
 
+// Pre-Allocated Snow Footprint & Sled Track Pool (Zero GC!)
+const PRINT_POOL = [];
+const printGeo = new THREE.PlaneGeometry(0.32, 0.52); printGeo.rotateX(-Math.PI / 2);
+for (let i = 0; i < 44; i++) {
+  const m = new THREE.Mesh(printGeo, new THREE.MeshBasicMaterial({ color: 0x6a90b8, transparent: true, opacity: 0, depthWrite: false }));
+  m.visible = false; scene.add(m);
+  PRINT_POOL.push({ mesh: m, active: false, life: 0 });
+}
+let printCursor = 0;
+function spawnFootprint(x, z, wide = false) {
+  const p = PRINT_POOL[printCursor]; printCursor = (printCursor + 1) % PRINT_POOL.length;
+  p.active = true; p.life = 1.1;
+  p.mesh.position.set(x, 0.025, z);
+  p.mesh.scale.set(wide ? 0.55 : 1.0, 1, wide ? 2.8 : 1.0);
+  p.mesh.material.opacity = 0.34; p.mesh.visible = true;
+}
+
 // Pre-Allocated Burst Shard Pool (Zero per-frame allocations!)
 const BURST_POOL = [];
 const sharedShardGeo = new THREE.DodecahedronGeometry(0.15);
@@ -1793,6 +1982,8 @@ const ui = {
   hud: document.getElementById('hud'), score: document.getElementById('hud-score'),
   dist: document.getElementById('hud-dist'), bells: document.getElementById('hud-bells'),
   mult: document.getElementById('hud-mult'), secondWind: document.getElementById('hud-secondwind'),
+  auroraWrap: document.getElementById('aurora-wrap'), auroraLabel: document.getElementById('aurora-label'),
+  auroraPct: document.getElementById('aurora-pct'), auroraFill: document.getElementById('aurora-fill'),
   fx: document.getElementById('fx-overlay'), speedLines: document.getElementById('speed-lines'),
   rideGateTag: document.getElementById('ride-gate-tag'), popupLayer: document.getElementById('popup-layer'),
   toast: document.getElementById('toast-banner'), windWarn: document.getElementById('wind-warning'),
@@ -1936,6 +2127,21 @@ function endRide() {
   ui.speedLines.classList.remove('active'); ui.fx.className = 'shield-glow';
 }
 
+function addAuroraCharge(amount) {
+  if (state.feverTimer > 0) return;
+  state.auroraCharge = Math.min(100, state.auroraCharge + amount);
+  if (state.auroraCharge >= 100) {
+    state.auroraCharge = 100;
+    state.feverTimer = 8.0;
+    sfx.playFanfare();
+    showPopup('✦ AURORA OVERDRIVE! ✦', '#34e89e');
+    showToast('✦ AURORA OVERDRIVE — SMASH OBSTACLES FOR BELLS! ✦');
+    ui.fx.className = 'fever-glow';
+    ui.auroraWrap.classList.add('active');
+    spawnBurst(new THREE.Vector3(state.x, state.y + 1.2, 0), 0x34e89e, 26);
+  }
+}
+
 function resetGame() {
   Object.assign(state, {
     speed: BASE_SPEED, distance: 0, score: 0, bells: 0, bellCombo: 0,
@@ -1945,13 +2151,16 @@ function resetGame() {
     slideTimer: 0, shieldTimer: 0, secondWindReady: save.upgrades.shield > 0,
     stumbleTimer: 0, hitstopTimer: 0, camLandDip: 0, squashTimer: 0,
     bestArchSpawned: false, bestArchPassed: false,
-    activeRide: null, rideTimer: 0, windForceTimer: 0, shake: 0
+    activeRide: null, rideTimer: 0, windForceTimer: 0, shake: 0,
+    auroraCharge: 0, feverTimer: 0, startSwoop: 1.0, nextMilestoneIdx: 0, stepDistAccum: 0
   });
   Object.values(rideMounts).forEach(m => m.visible = false);
   shieldSphere.visible = false;
+  PRINT_POOL.forEach(p => { p.active = false; p.mesh.visible = false; });
   dwarf.bodyPivot.position.set(0, 0, 0); dwarf.bodyPivot.rotation.set(0, 0, 0); dwarf.bodyPivot.scale.set(1, 1, 1);
   ui.rideHud.classList.remove('show'); ui.windWarn.classList.remove('show');
   ui.speedLines.classList.remove('active'); ui.rideGateTag.style.opacity = '0'; ui.fx.className = '';
+  ui.auroraWrap.classList.remove('active');
   ui.secondWind.classList.toggle('on', state.secondWindReady);
 
   segments.forEach((seg, i) => { seg.group.position.z = -i * SEGMENT_LENGTH; populateSegment(seg, 0, i); });
@@ -2080,6 +2289,7 @@ function animate() {
   const rawDt = Math.min(clock.getDelta(), 0.05);
   const elapsed = clock.elapsedTime;
   skyUniforms.uTime.value = elapsed;
+  worldCurveUniforms.uSparkleTime.value = elapsed;
 
   if (state.hitstopTimer > 0) {
     state.hitstopTimer -= rawDt;
@@ -2092,10 +2302,12 @@ function animate() {
   updateSantaFlyover(dt, elapsed);
   updatePools(dt);
 
-  // Per-segment flag flutter (zero memory leak!)
+  // Per-segment flag flutter & landmark spinners (zero memory leak!)
   for (let s = 0; s < segments.length; s++) {
     const fl = segments[s].flags;
     for (let f = 0; f < fl.length; f++) fl[f].rotation.y = Math.sin(elapsed * 5.2 + s * 1.3 + f) * 0.28;
+    const sp = segments[s].spinners;
+    for (let k = 0; k < sp.length; k++) sp[k].rotation.x += dt * 1.1;
   }
 
   if (state.mode === 'title') {
@@ -2119,14 +2331,42 @@ function animate() {
   worldCurveUniforms.uCurveY.value = 0.00048 + Math.sin(state.distance * 0.012) * 0.00014;
 
   const ride = state.activeRide;
-  const speedMult = ride && ride.id === 'barrel' ? 1.52 : (ride && ride.id === 'sleigh' ? 1.25 : 1.0);
+  const feverBoost = state.feverTimer > 0 ? 1.18 : 1.0;
+  const speedMult = (ride && ride.id === 'barrel' ? 1.52 : (ride && ride.id === 'sleigh' ? 1.25 : 1.0)) * feverBoost;
   const baseProgSpeed = Math.min(MAX_SPEED, BASE_SPEED + state.distance * 0.011);
   state.speed = THREE.MathUtils.lerp(state.speed, baseProgSpeed * speedMult, dt * 4);
 
   const dz = state.speed * dt;
   state.distance += dz * 0.55;
-  const mult = (getBaseMult() + state.streakBonus) * (ride ? ride.mult : 1);
+  const mult = (getBaseMult() + state.streakBonus) * (ride ? ride.mult : 1) * (state.feverTimer > 0 ? 2 : 1);
   state.score += dz * 1.8 * mult;
+
+  // Milestone Yule Ranks!
+  if (state.nextMilestoneIdx < MILESTONES.length && state.distance >= MILESTONES[state.nextMilestoneIdx].dist) {
+    const ms = MILESTONES[state.nextMilestoneIdx++];
+    save.totalBells += ms.reward; persistSave();
+    sfx.playFanfare();
+    showToast(`★ RANK UNLOCKED: ${ms.rank}! (+${ms.reward} 🔔) ★`);
+    spawnBurst(new THREE.Vector3(state.x, state.y + 1.8, 0), 0xffd978, 20);
+  }
+
+  // Aurora Overdrive Countdown & Sky Glow Boost
+  if (state.feverTimer > 0) {
+    state.feverTimer -= dt;
+    state.auroraCharge = Math.max(0, (state.feverTimer / 8.0) * 100);
+    skyUniforms.uAuroraBoost.value = THREE.MathUtils.lerp(skyUniforms.uAuroraBoost.value, 2.4, dt * 4);
+    if (Math.random() < dt * 16) spawnBurst(new THREE.Vector3(state.x + (Math.random() - 0.5) * 0.8, state.y + 0.9, 0.5), 0x34e89e, 1);
+    if (state.feverTimer <= 0) {
+      state.feverTimer = 0; state.auroraCharge = 0; state.shieldTimer = 1.6;
+      ui.auroraWrap.classList.remove('active');
+      if (!state.activeRide) ui.fx.className = 'shield-glow';
+    }
+  } else {
+    skyUniforms.uAuroraBoost.value = THREE.MathUtils.lerp(skyUniforms.uAuroraBoost.value, 1.0, dt * 3);
+  }
+  ui.auroraFill.style.width = `${Math.round(state.auroraCharge)}%`;
+  ui.auroraPct.textContent = state.feverTimer > 0 ? `${state.feverTimer.toFixed(1)}s` : `${Math.round(state.auroraCharge)}%`;
+  ui.auroraLabel.textContent = state.feverTimer > 0 ? '✦ OVERDRIVE 2x!' : '✦ Aurora Overdrive';
 
   const newBiome = Math.floor(state.distance / 380) % BIOMES.length;
   if (newBiome !== state.currentBiome) {
@@ -2218,13 +2458,24 @@ function animate() {
     }
   }
 
-  // Billowing Snow Puffs / Sleigh Stardust / Chimney Smoke
+  // Billowing Snow Puffs, Boot Footprints / Sled Tracks & Chimney Smoke
   puffAccum += dt;
   if (ride && ride.id === 'sleigh') {
     if (puffAccum >= 0.065) { puffAccum = 0; spawnBurst(new THREE.Vector3(state.x + (Math.random() - 0.5) * 1.0, state.y + 0.3, 0.9), 0xffd978, 1); }
   } else if (state.y < 0.25) {
     const rate = (ride && ride.id === 'barrel') ? 0.032 : 0.075;
     if (puffAccum >= rate) { puffAccum = 0; spawnSnowPuff(state.x, 0, 0.25, (ride && ride.id === 'barrel') ? 1.35 : 0.78); }
+    state.stepDistAccum += dz;
+    if (state.stepDistAccum > 1.35 && state.currentBiome !== 1) {
+      state.stepDistAccum = 0;
+      if (ride && ride.id === 'barrel') {
+        spawnFootprint(state.x - 0.52, 0.3, true);
+        spawnFootprint(state.x + 0.52, 0.3, true);
+      } else if (!ride) {
+        state.stepSide = -state.stepSide;
+        spawnFootprint(state.x + state.stepSide * 0.22, 0.25, false);
+      }
+    }
   }
   if (Math.random() < dt * 4.2) {
     for (const seg of segments) {
@@ -2268,6 +2519,7 @@ function animate() {
         state.bells++; state.bellCombo++;
         state.streakBonus = Math.min(2, Math.floor(state.bellCombo / 15));
         state.score += 35 * mult;
+        addAuroraCharge(4);
         sfx.playBell(state.bellCombo);
         spawnBurst(new THREE.Vector3(state.x, state.y + 1.1, 0), 0xffd978, 5);
         if (state.bells % 5 === 0) checkMissions();
@@ -2282,7 +2534,7 @@ function animate() {
       if (Math.abs(worldZ) < 1.6 && Math.abs(LANES[sr.lane] - state.x) < 1.5) {
         sr.collected = true; sr.mesh.visible = false;
         const pts = 250 * mult;
-        state.score += pts;
+        state.score += pts; addAuroraCharge(15);
         sfx.playStarRing();
         showPopup(`+${pts} STAR RING!`, '#34e89e');
         spawnBurst(new THREE.Vector3(state.x, state.y + 1.0, 0), 0x34e89e, 16);
@@ -2306,33 +2558,56 @@ function animate() {
       }
     }
 
-    // Obstacles (Tighter hitbox, Side-Graze Stumble & Near-Miss Close Calls!)
+    // Obstacles (Ramps, Rolling Snowballs, Aurora Overdrive Smash, Tight Hitboxes & Close Calls!)
     for (const obs of seg.obstacles) {
       if (obs.smashed) continue;
+      if (obs.kind === 'rolling_ball') {
+        obs.zLocal += 7.5 * dt;
+        obs.mesh.position.z = obs.zLocal;
+        obs.mesh.userData.ball.rotation.x += dt * 7.5;
+      }
       const worldZ = seg.group.position.z + obs.zLocal;
       const dxObs = Math.abs(LANES[obs.lane] - state.x);
+
+      // Ski-Jump Ramp Launch!
+      if (obs.kind === 'ramp') {
+        if (worldZ > -1.4 && worldZ < 1.1 && dxObs < 1.08 && state.y < 1.2) {
+          obs.smashed = true;
+          state.isJumping = true; state.vy = 23.2; state.slideTimer = 0; state.squashTimer = 0.16;
+          sfx.playStarRing();
+          showPopup('🚀 SKI JUMP!', '#7de2ff');
+          spawnBurst(new THREE.Vector3(state.x, 0.5, 0), 0xffffff, 12);
+        }
+        continue;
+      }
 
       // Near-Miss Detection!
       if (!obs.nearMissed && worldZ > 0.3 && worldZ < 1.4 && dxObs >= 0.95 && dxObs < 1.85 && !(ride && ride.id === 'sleigh')) {
         obs.nearMissed = true;
         state.closeCalls++;
-        state.score += 100 * mult;
+        state.score += 100 * mult; addAuroraCharge(12);
         state.hitstopTimer = 0.032;
         sfx.playCloseCall();
         showPopup(`+${100 * mult} CLOSE CALL!`, '#7de2ff');
         checkMissions();
       }
 
-      const zFront = obs.kind === 'low' ? -0.46 : -0.72;
-      const zBack  = obs.kind === 'low' ?  0.42 :  0.65;
+      const zFront = (obs.kind === 'low' || obs.kind === 'rolling_ball') ? -0.46 : -0.72;
+      const zBack  = (obs.kind === 'low' || obs.kind === 'rolling_ball') ?  0.42 :  0.65;
       if (worldZ > zFront && worldZ < zBack && dxObs < 0.94) {
         if (ride && ride.id === 'sleigh') continue;
+        // Aurora Overdrive shatters obstacles into bonus bells!
+        if (state.feverTimer > 0) {
+          obs.smashed = true; obs.mesh.visible = false; state.smashes++; state.bells += 2; state.score += 200 * mult; state.shake = 0.25;
+          sfx.playSmash(); spawnBurst(new THREE.Vector3(LANES[obs.lane], 1.1, 0), 0x34e89e, 16);
+          showPopup(`+${200 * mult} OVERDRIVE!`, '#34e89e'); checkMissions(); continue;
+        }
         if (ride && ride.id === 'reindeer') {
           obs.smashed = true; obs.mesh.visible = false; state.smashes++; state.score += 150 * mult; state.shake = 0.34; state.hitstopTimer = 0.03;
           sfx.playSmash(); spawnBurst(new THREE.Vector3(LANES[obs.lane], 1.1, 0), 0xffd978, 16);
           showPopup(`+${150 * mult} SMASH!`, '#ffd978'); checkMissions(); continue;
         }
-        if (ride && ride.id === 'snowball' && obs.kind === 'low') {
+        if (ride && ride.id === 'snowball' && (obs.kind === 'low' || obs.kind === 'rolling_ball')) {
           obs.smashed = true; obs.mesh.visible = false; state.smashes++; state.score += 100 * mult; state.shake = 0.22;
           sfx.playSmash(); spawnBurst(new THREE.Vector3(LANES[obs.lane], 0.8, 0), 0xebf6ff, 14);
           rideMounts.snowball.scale.setScalar(Math.min(1.38, rideMounts.snowball.scale.x + 0.06));
@@ -2341,7 +2616,7 @@ function animate() {
         if (state.shieldTimer > 0) {
           obs.smashed = true; obs.mesh.visible = false; spawnBurst(new THREE.Vector3(LANES[obs.lane], 1.0, 0), 0xffd978, 10); continue;
         }
-        const clearedLow = (obs.kind === 'low' && state.y > 0.48);
+        const clearedLow = (obs.kind === 'low' && state.y > 0.48) || (obs.kind === 'rolling_ball' && state.y > 0.88);
         const clearedHigh = (obs.kind === 'high' && ((state.slideTimer > 0 && state.y < 0.42) || state.y > 2.35));
         if (!clearedLow && !clearedHigh) {
           // Forgiving Side-Graze Stumble if switching laterally into an obstacle!
@@ -2370,24 +2645,32 @@ function animate() {
     }
   }
 
-  // Dynamic Chase Camera (Speed FOV Ramp + Banking Roll + Landing Dip!)
+  // Dynamic Chase Camera (Cinematic Start-Run Swoop + Speed FOV Ramp + Banking Roll + Landing Dip!)
   const speedFov = THREE.MathUtils.clamp(60 + (state.speed - BASE_SPEED) * 0.32, 60, 68);
-  const targetFov = (ride && ride.id === 'barrel') ? 75 : (ride && ride.id === 'sleigh' ? 66 : speedFov);
+  const targetFov = (ride && ride.id === 'barrel') ? 75 : (state.feverTimer > 0 ? 70 : (ride && ride.id === 'sleigh' ? 66 : speedFov));
   camera.fov = THREE.MathUtils.lerp(camera.fov, targetFov, dt * 4);
   camera.updateProjectionMatrix();
 
   const camY = (ride && ride.id === 'sleigh') ? state.y + 3.0 : (ride && ride.id === 'barrel' ? 3.2 : 4.25 + state.y * 0.32 + state.camLandDip);
   const camZ = (ride && ride.id === 'sleigh') ? 9.6 : (ride && ride.id === 'barrel' ? 6.9 : 8.2);
-  camera.position.x = THREE.MathUtils.lerp(camera.position.x, state.x * 0.68, dt * 7);
-  camera.position.y = THREE.MathUtils.lerp(camera.position.y, camY, dt * 7);
-  camera.position.z = THREE.MathUtils.lerp(camera.position.z, camZ, dt * 5);
-  if (state.shake > 0) {
-    state.shake = Math.max(0, state.shake - dt * 1.9);
-    camera.position.x += (Math.random() - 0.5) * state.shake * 0.6;
-    camera.position.y += (Math.random() - 0.5) * state.shake * 0.45;
+  if (state.startSwoop > 0) {
+    state.startSwoop = Math.max(0, state.startSwoop - dt * 1.25);
+    const e = state.startSwoop * state.startSwoop * (3 - 2 * state.startSwoop);
+    const ang = e * Math.PI;
+    camera.position.set(Math.sin(ang) * 7.2 + state.x * 0.5, THREE.MathUtils.lerp(camY, 2.7, e), Math.cos(ang) * camZ);
+    camera.lookAt(state.x * 0.35, state.y + 1.45, THREE.MathUtils.lerp(-16, 0, e));
+  } else {
+    camera.position.x = THREE.MathUtils.lerp(camera.position.x, state.x * 0.68, dt * 7);
+    camera.position.y = THREE.MathUtils.lerp(camera.position.y, camY, dt * 7);
+    camera.position.z = THREE.MathUtils.lerp(camera.position.z, camZ, dt * 5);
+    if (state.shake > 0) {
+      state.shake = Math.max(0, state.shake - dt * 1.9);
+      camera.position.x += (Math.random() - 0.5) * state.shake * 0.6;
+      camera.position.y += (Math.random() - 0.5) * state.shake * 0.45;
+    }
+    camera.lookAt(state.x * 0.35, state.y + 1.5, -16);
+    camera.rotation.z = THREE.MathUtils.lerp(camera.rotation.z, -state.vx * 0.0055, dt * 8);
   }
-  camera.lookAt(state.x * 0.35, state.y + 1.5, -16);
-  camera.rotation.z = THREE.MathUtils.lerp(camera.rotation.z, -state.vx * 0.0055, dt * 8);
 
   // Project curved Ride Gate label into 2D screen space!
   if (nearestRideGate && !state.activeRide) {
@@ -2505,6 +2788,13 @@ function updatePools(dt) {
     b.mesh.rotation.x += dt * 6; b.mesh.rotation.y += dt * 5;
     b.mesh.scale.setScalar(Math.max(0.01, b.life * 1.4));
     if (b.life <= 0) { b.active = false; b.mesh.visible = false; }
+  }
+  for (let i = 0; i < PRINT_POOL.length; i++) {
+    const p = PRINT_POOL[i]; if (!p.active) continue;
+    p.life -= dt;
+    p.mesh.position.z += (state.mode === 'playing' ? state.speed : 0) * dt;
+    p.mesh.material.opacity = Math.max(0, (p.life / 1.1) * 0.34);
+    if (p.life <= 0 || p.mesh.position.z > 12) { p.active = false; p.mesh.visible = false; }
   }
 }
 
