@@ -14,6 +14,8 @@ export class BramRig {
 
   private scarfSegments: THREE.Group[] = [];
   private hatTipPivot = new THREE.Group();
+  private leftArm = new THREE.Group();
+  private rightArm = new THREE.Group();
   private lanternPivot = new THREE.Group();
   private lanternLight: THREE.PointLight;
   private lanternHalo: THREE.Sprite;
@@ -168,15 +170,22 @@ export class BramRig {
       prev = sp;
     }
 
-    // Arms gripping skiing posture
+    // Articulated arms holding twin wooden Nordic ski poles with leather baskets!
     for (const side of [-1, 1]) {
-      const arm = new THREE.Group();
+      const arm = side < 0 ? this.leftArm : this.rightArm;
       arm.position.set(side * 0.46, 1.12, 0);
-      arm.rotation.set(0.75, 0, side * 0.22);
+      arm.rotation.set(0.65, 0, side * 0.22);
       const sleeve = new THREE.Mesh(new THREE.CapsuleGeometry(0.12, 0.30, 8, 12), tunicMat); sleeve.position.y = -0.18; sleeve.castShadow = true;
       const cuff = new THREE.Mesh(new THREE.TorusGeometry(0.13, 0.055, 8, 12), furMat); cuff.rotation.x = Math.PI / 2; cuff.position.y = -0.35;
       const mitten = new THREE.Mesh(new THREE.SphereGeometry(0.135, 12, 12), redMat); mitten.position.y = -0.45;
-      arm.add(sleeve, cuff, mitten);
+      // Ski pole extending down-backward from mitten
+      const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.022, 0.018, 1.55, 6), darkWoodMat);
+      pole.position.set(side * 0.02, -0.78, 0.38);
+      pole.rotation.x = -0.62;
+      const basket = new THREE.Mesh(new THREE.TorusGeometry(0.09, 0.02, 6, 10), leatherMat);
+      basket.position.set(side * 0.02, -1.32, 0.78);
+      basket.rotation.x = Math.PI / 2 - 0.62;
+      arm.add(sleeve, cuff, mitten, pole, basket);
       this.bodyPivot.add(arm);
     }
 
@@ -267,9 +276,12 @@ export class BramRig {
     airborne: boolean,
     pitch: number,
     flameNorm: number,
-    shieldActive: boolean
+    shieldActive: boolean,
+    suspY = 0,
+    tucking = false,
+    crashProgress = 0
   ): void {
-    const freq = Math.max(3, speed * 0.48);
+    const freq = Math.max(3, speed * 0.44);
 
     // Secondary cloth/scarf wind motion
     for (let i = 0; i < this.scarfSegments.length; i++) {
@@ -287,15 +299,32 @@ export class BramRig {
     this.fpLanternLight.intensity = 2.6 * lPow;
     this.fpLanternCoreMat.emissiveIntensity = 1.6 + flameNorm * 2.8;
 
-    // Carving bank lean + drift angle + mid-air pitch
-    this.bodyPivot.rotation.z = THREE.MathUtils.lerp(this.bodyPivot.rotation.z, -steerVisual * 0.34, 0.16);
-    this.bodyPivot.rotation.y = THREE.MathUtils.lerp(this.bodyPivot.rotation.y, drifting ? -steerVisual * 0.42 : 0, 0.14);
-    this.bodyPivot.rotation.x = THREE.MathUtils.lerp(this.bodyPivot.rotation.x, airborne ? pitch : 0.14, 0.16);
+    if (crashProgress > 0) {
+      // Dramatic forward snow-tumble wipeout roll!
+      this.bodyPivot.position.y = Math.sin(crashProgress * Math.PI) * 0.55;
+      this.bodyPivot.rotation.x = -crashProgress * Math.PI * 2.5;
+      this.bodyPivot.rotation.z = Math.sin(crashProgress * Math.PI * 3) * 0.7;
+      this.leftArm.rotation.x = -0.8;
+      this.rightArm.rotation.x = -0.8;
+    } else {
+      // Grounded suspension compression + deep tuck or carving stance
+      const targetScaleY = tucking && !airborne ? 0.84 : THREE.MathUtils.clamp(1.0 + suspY * 0.42, 0.8, 1.08);
+      this.bodyPivot.scale.y = THREE.MathUtils.lerp(this.bodyPivot.scale.y, targetScaleY, 0.18);
+      this.bodyPivot.position.y = THREE.MathUtils.lerp(this.bodyPivot.position.y, suspY, 0.24);
+      this.bodyPivot.rotation.z = THREE.MathUtils.lerp(this.bodyPivot.rotation.z, -steerVisual * 0.36, 0.16);
+      this.bodyPivot.rotation.y = THREE.MathUtils.lerp(this.bodyPivot.rotation.y, drifting ? -steerVisual * 0.42 : 0, 0.14);
+      this.bodyPivot.rotation.x = THREE.MathUtils.lerp(this.bodyPivot.rotation.x, airborne ? pitch : (tucking ? 0.38 : 0.14), 0.16);
+
+      // Rhythmic double-pole ski-push animation when grounded & accelerating!
+      const polePush = airborne ? 0.2 : (tucking ? 0.95 : 0.45 + Math.sin(t * 5.2) * 0.28);
+      this.leftArm.rotation.x = THREE.MathUtils.lerp(this.leftArm.rotation.x, polePush, 0.16);
+      this.rightArm.rotation.x = THREE.MathUtils.lerp(this.rightArm.rotation.x, polePush, 0.16);
+    }
 
     // 1st-person GoPro lantern sway & handlebar bob
     this.fpLanternPivot.rotation.z = steerVisual * 0.42 + Math.sin(t * freq) * 0.08;
     this.fpLanternPivot.rotation.x = Math.cos(t * freq * 0.9) * 0.06;
-    this.fpRig.position.y = Math.sin(t * freq) * (airborne ? 0.008 : 0.018);
+    this.fpRig.position.y = Math.sin(t * freq) * (airborne ? 0.008 : 0.018) + suspY * 0.25;
     this.fpRig.rotation.z = -steerVisual * 0.09;
 
     this.shieldMesh.visible = shieldActive;

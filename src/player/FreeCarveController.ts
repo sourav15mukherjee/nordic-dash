@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import type { AudioEngine } from '../engine/AudioEngine';
 import type { ParticlePool } from '../engine/ParticlePool';
 import type { FjordWorld } from '../world/FjordWorld';
+import { hasViaductParapet, sampleTrailCrossSection } from '../world/TrailSpline';
 import type { BramRig } from './BramRig';
 
 export type GameMode = 'title' | 'playing' | 'paused' | 'victory';
@@ -14,31 +15,34 @@ export interface HudSnapshot {
   totalM: number;
   progress: number;
   bells: number;
-  flame: number; // 0..100
+  flame: number;
   driftTier: 0 | 1 | 2;
   overdrive: boolean;
   cliffSkim: boolean;
   onViaduct: boolean;
   rescues: number;
   cleanLandings: number;
+  crashes: number;
   timeSec: number;
   camView: CameraView;
 }
 
 /**
- * Free-Carve Downhill Mountain Trail Physics Controller:
- * - Zero 3-lane rails: continuous carving along the real Geirangerfjord DEM & Sky-Viaducts
- * - Real downhill slope acceleration + counter-steer 2-tier Snow Drift Boost
- * - Jump + mid-air slope pitching (W/S) for Clean Landing +25% Speed Surges
- * - Belt-Lantern Flame loop stoked by Cliff-Skimming, drifting, Clean Landings & Yule Bells
- * - Real gravity freefall off unguarded cliffs with Rope-Bell Checkpoint Rescue!
+ * Grounded, Physical Free-Carve Downhill Controller:
+ * - Follows exact analytical TrailRibbon / Sky-Viaduct surface with spring-damper suspension
+ *   (ZERO twitchy falling or DEM triangle-crease bouncing!)
+ * - Banked uphill snow-berm & rock-wall scrape deflection (NEVER climbs mountains!)
+ * - Solid viaduct stone parapet collisions synchronized with hasViaductParapet()
+ * - Physical snow-tumble crash wipeout on obstacles, trees, or high-angle wall slams
+ * - Real off-cliff gravity drops only at unguarded right cliff edge or open viaduct gaps
  */
 export class FreeCarveController {
   public pos = new THREE.Vector3();
-  public heading = 0; // radians (forward = (-sin(h), 0, -cos(h)))
+  public heading = 0;
   public speed = 0;
   public vy = 0;
   public airborne = false;
+  public airTime = 0;
   public pitch = 0;
   public drifting = false;
   public driftCharge = 0;
@@ -49,6 +53,7 @@ export class FreeCarveController {
   public cliffSkim = false;
   public fallingIntoChasm = false;
   public shieldTimer = 0;
+  public crashTimer = 0;
   public onViaduct = false;
 
   public mode: GameMode = 'title';
@@ -56,6 +61,7 @@ export class FreeCarveController {
   public bells = 0;
   public rescues = 0;
   public cleanLandings = 0;
+  public crashes = 0;
   public elapsedRun = 0;
   public currentS = 0;
 
@@ -63,8 +69,10 @@ export class FreeCarveController {
   private lastSafeIdx = 0;
   private jumpBuffer = 0;
   private steerVisual = 0;
+  private suspY = 0;
+  private suspVel = 0;
   private camShake = 0;
-  private camLandDip = 0;
+  private camRoll = 0;
   private keys = new Set<string>();
   private touchSteer = 0;
   private puffAccum = 0;
@@ -97,7 +105,7 @@ export class FreeCarveController {
       if (this.mode === 'playing') this.mode = 'paused';
       else if (this.mode === 'paused') this.mode = 'playing';
     }
-    if (e.code === 'Space' && this.mode === 'playing') {
+    if (e.code === 'Space' && this.mode === 'playing' && this.crashTimer <= 0) {
       if (!this.airborne && !this.fallingIntoChasm) this.doJump();
       else this.jumpBuffer = 0.14;
     }
@@ -118,6 +126,34 @@ export class FreeCarveController {
     this.bram.fpRig.visible = this.camView === '1p' && this.mode === 'playing';
   }
 
+  /** Deterministic QA helper to inspect any point along the 2.5km descent */
+  teleportToS(s: number): void {
+    const f = this.world.spline.sampleAtArcLength(s);
+    const yOff = f.isViaduct ? 0.12 : sampleTrailCrossSection(0, f.halfWidth);
+    this.pos.set(f.pos.x, f.pos.y + yOff, f.pos.z);
+    this.heading = Math.atan2(-f.tangent.x, -f.tangent.z);
+    this.vy = 0;
+    this.airborne = false;
+    this.airTime = 0;
+    this.fallingIntoChasm = false;
+    this.crashTimer = 0;
+    this.nearestIdx = f.index;
+    this.lastSafeIdx = Math.max(0, f.index - 4);
+    this.currentS = f.s;
+    this.suspY = 0;
+    this.suspVel = 0;
+    this.camRoll = 0;
+    this.speed = Math.max(this.speed, 22);
+    this.bram.root.position.copy(this.pos);
+    this.bram.root.rotation.set(0, this.heading, 0);
+    // Snap chase camera cleanly behind Bram so lerp doesn't fly through terrain!
+    const fwdX = -Math.sin(this.heading);
+    const fwdZ = -Math.cos(this.heading);
+    this.camera.up.set(0, 1, 0);
+    this.camera.position.set(this.pos.x - fwdX * 8.0, this.pos.y + 3.6, this.pos.z - fwdZ * 8.0);
+    this.camera.lookAt(this.pos.x + fwdX * 28, this.pos.y + 1.55, this.pos.z + fwdZ * 28);
+  }
+
   startRun(): void {
     this.audio.init();
     this.resetToStart();
@@ -130,11 +166,13 @@ export class FreeCarveController {
 
   resetToStart(): void {
     const f = this.world.spline.frames[4];
-    this.pos.copy(f.pos);
+    const startY = f.pos.y + sampleTrailCrossSection(0, f.halfWidth);
+    this.pos.set(f.pos.x, startY, f.pos.z);
     this.heading = Math.atan2(-f.tangent.x, -f.tangent.z);
     this.speed = 0;
     this.vy = 0;
     this.airborne = false;
+    this.airTime = 0;
     this.pitch = 0;
     this.drifting = false;
     this.driftCharge = 0;
@@ -145,38 +183,56 @@ export class FreeCarveController {
     this.cliffSkim = false;
     this.fallingIntoChasm = false;
     this.shieldTimer = 0;
+    this.crashTimer = 0;
+    this.suspY = 0;
+    this.suspVel = 0;
+    this.camRoll = 0;
     this.nearestIdx = f.index;
     this.lastSafeIdx = f.index;
     this.currentS = f.s;
     this.bells = 0;
     this.rescues = 0;
     this.cleanLandings = 0;
+    this.crashes = 0;
     this.elapsedRun = 0;
 
-    // Reset collectible bells
-    for (const b of this.world.props.bells) {
-      b.collected = false;
-      b.mesh.visible = true;
-    }
+    for (const b of this.world.props.bells) { b.collected = false; b.mesh.visible = true; }
+    for (const o of this.world.props.obstacles) { o.smashed = false; o.mesh.visible = true; }
     this.bram.root.position.copy(this.pos);
     this.bram.root.rotation.set(0, this.heading, 0);
   }
 
   private doJump(): void {
     this.airborne = true;
-    this.vy = 14.2 + this.speed * 0.14;
+    this.airTime = 0;
+    this.vy = 13.8 + this.speed * 0.12;
     this.jumpBuffer = 0;
+    this.suspVel = 2.0;
     this.audio.playJump();
+  }
+
+  private triggerCrash(reason: string): void {
+    if (this.crashTimer > 0 || this.shieldTimer > 0) return;
+    this.crashTimer = 1.3;
+    this.crashes++;
+    this.drifting = false;
+    this.driftCharge = 0;
+    this.driftTier = 0;
+    this.camShake = 0.65;
+    this.flame = Math.max(12, this.flame - 14);
+    this.audio.playFelt(45, 0.09, 0.6);
+    this.onPopup(`💥 ${reason}`, '#ff7676');
+    this.particles.spawnBurst(this.pos.clone().add(new THREE.Vector3(0, 0.8, 0)), 0xffffff, 22, 9);
   }
 
   private triggerBoost(power: number, label: string, color: string): void {
     this.boostTimer = Math.max(this.boostTimer, power);
-    this.speed = Math.min(48, this.speed + 7.5 + power * 2.2);
-    this.camShake = 0.28;
+    this.speed = Math.min(46, this.speed + 6.5 + power * 2.0);
+    this.camShake = 0.25;
     this.flame = Math.min(100, this.flame + 14);
     this.audio.playBoost();
     this.onPopup(label, color);
-    this.particles.spawnBurst(this.pos.clone().add(new THREE.Vector3(0, 0.8, 0)), 0x7de2ff, 14, 7);
+    this.particles.spawnBurst(this.pos.clone().add(new THREE.Vector3(0, 0.8, 0)), 0x7de2ff, 12, 6);
   }
 
   private stokeFlame(amount: number): void {
@@ -184,15 +240,14 @@ export class FreeCarveController {
     this.flame = Math.min(100, this.flame + amount);
     if (this.flame >= 100) {
       this.overdriveTimer = 7.0;
-      this.speed = Math.min(50, this.speed + 8);
+      this.speed = Math.min(48, this.speed + 7);
       this.audio.playFanfare();
       this.onPopup('✦ AURORA OVERDRIVE! ✦', '#34e89e');
-      this.particles.spawnBurst(this.pos.clone().add(new THREE.Vector3(0, 1.2, 0)), 0x34e89e, 24, 9);
+      this.particles.spawnBurst(this.pos.clone().add(new THREE.Vector3(0, 1.2, 0)), 0x34e89e, 18, 7);
     }
   }
 
   update(dt: number, elapsed: number): void {
-    // Animate collectible Yule Bells
     for (const b of this.world.props.bells) {
       if (b.collected) continue;
       b.mesh.rotation.y = elapsed * 2.1 + b.pos.z * 0.05;
@@ -200,23 +255,23 @@ export class FreeCarveController {
     }
 
     if (this.mode === 'title') {
-      // Hero scenic overlook shot showing Bram, the sheer fjord cliff & colossal Sky-Viaducts!
       const f = this.world.spline.frames[4];
-      const sway = Math.sin(elapsed * 0.35) * 2.4;
+      const sway = Math.sin(elapsed * 0.35) * 1.8;
+      this.camera.up.set(0, 1, 0);
       this.camera.position.set(
-        f.pos.x - f.tangent.x * 9.5 + f.right.x * (3.2 + sway),
-        f.pos.y + 4.4,
-        f.pos.z - f.tangent.z * 9.5 + f.right.z * (3.2 + sway)
+        f.pos.x - f.tangent.x * 8.5 + f.right.x * (2.6 + sway),
+        f.pos.y + 4.1,
+        f.pos.z - f.tangent.z * 8.5 + f.right.z * (2.6 + sway)
       );
       this.camera.lookAt(
-        f.pos.x + f.tangent.x * 48 + f.right.x * 6,
-        f.pos.y - 4.5,
-        f.pos.z + f.tangent.z * 48 + f.right.z * 6
+        f.pos.x + f.tangent.x * 52 + f.right.x * 8,
+        f.pos.y - 3.5,
+        f.pos.z + f.tangent.z * 52 + f.right.z * 8
       );
-      this.bram.root.position.copy(f.pos);
+      this.bram.root.position.copy(this.pos);
       this.bram.root.rotation.set(0, this.heading, 0);
       this.bram.fpRig.visible = false;
-      this.bram.update(elapsed, 6, 0, false, false, 0, 0.85, false);
+      this.bram.update(elapsed, 6, 0, false, false, 0, 0.85, false, 0, false, 0);
       this.audio.updateContinuous(0.15, false, false, false);
       this.emitHud();
       return;
@@ -242,6 +297,44 @@ export class FreeCarveController {
     if (this.boostTimer > 0) this.boostTimer -= dt;
     if (this.skimPopupCd > 0) this.skimPopupCd -= dt;
 
+    // Suspension spring-damper recovery
+    const springF = -this.suspY * 140 - this.suspVel * 16;
+    this.suspVel += springF * dt;
+    this.suspY = THREE.MathUtils.clamp(this.suspY + this.suspVel * dt, -0.45, 0.25);
+
+    // Handle active Crash Wipeout state!
+    if (this.crashTimer > 0) {
+      this.crashTimer -= dt;
+      this.speed = Math.max(0, this.speed - 22 * dt);
+      const fwdX = -Math.sin(this.heading);
+      const fwdZ = -Math.cos(this.heading);
+      this.pos.x += fwdX * this.speed * dt;
+      this.pos.z += fwdZ * this.speed * dt;
+      const cs = this.world.sampleSurface(this.pos.x, this.pos.z, this.nearestIdx);
+      this.nearestIdx = cs.nearestFrameIndex;
+      if (cs.onTrail) this.pos.y = cs.height;
+
+      const prog = 1 - Math.max(0, this.crashTimer) / 1.3;
+      this.bram.root.position.copy(this.pos);
+      this.bram.root.rotation.set(0, this.heading, 0);
+      this.bram.update(elapsed, this.speed, 0, false, false, 0, this.flame / 100, false, 0, false, prog);
+      this.particles.spawnPuff(this.pos.clone().add(new THREE.Vector3(0, 0.25, 0)), new THREE.Vector3(0, 1.4, 0), 1.3);
+
+      // Stand back up cleanly centered on trail when crash finishes!
+      if (this.crashTimer <= 0) {
+        const fSafe = this.world.spline.frames[this.nearestIdx];
+        const yOff = fSafe.isViaduct ? 0.12 : sampleTrailCrossSection(0, fSafe.halfWidth);
+        this.pos.set(fSafe.pos.x, fSafe.pos.y + yOff, fSafe.pos.z);
+        this.heading = Math.atan2(-fSafe.tangent.x, -fSafe.tangent.z);
+        this.speed = 16;
+        this.shieldTimer = 2.0;
+      }
+      this.updateCamera(dt, fwdX, fwdZ);
+      this.audio.updateContinuous(0.1, false, false, false);
+      this.emitHud();
+      return;
+    }
+
     const left = this.keys.has('KeyA') || this.keys.has('ArrowLeft');
     const right = this.keys.has('KeyD') || this.keys.has('ArrowRight');
     const steerInput = (left ? -1 : 0) + (right ? 1 : 0) || this.touchSteer;
@@ -251,72 +344,120 @@ export class FreeCarveController {
 
     this.steerVisual = THREE.MathUtils.lerp(this.steerVisual, steerInput, dt * 10);
 
-    // Steering & 2-Tier Counter-Steer Drift Boost!
+    // Carving & 2-Tier Counter-Steer Drift Boost
     const wasDrifting = this.drifting;
-    this.drifting = !this.airborne && !this.fallingIntoChasm && driftHeld && Math.abs(steerInput) > 0.1 && this.speed > 14;
+    this.drifting = !this.airborne && !this.fallingIntoChasm && driftHeld && Math.abs(steerInput) > 0.1 && this.speed > 13;
     if (this.drifting) {
-      this.heading -= steerInput * 1.65 * dt;
+      this.heading -= steerInput * 1.55 * dt;
       this.driftCharge = Math.min(2.2, this.driftCharge + dt);
       this.driftTier = this.driftCharge > 1.35 ? 2 : this.driftCharge > 0.55 ? 1 : 0;
       this.stokeFlame(dt * 9);
     } else {
       if (wasDrifting && this.driftTier > 0) {
-        if (this.driftTier === 2) this.triggerBoost(1.8, '⚡ GOLD DRIFT BOOST!', '#ffd978');
-        else this.triggerBoost(1.1, '✦ DRIFT BOOST!', '#7de2ff');
+        if (this.driftTier === 2) this.triggerBoost(1.75, '⚡ GOLD DRIFT BOOST!', '#ffd978');
+        else this.triggerBoost(1.05, '✦ DRIFT BOOST!', '#7de2ff');
       }
       this.driftCharge = 0;
       this.driftTier = 0;
-      this.heading -= steerInput * 1.25 * dt;
+      this.heading -= steerInput * 1.18 * dt;
     }
 
-    // Forward vector on XZ plane
     const fwdX = -Math.sin(this.heading);
     const fwdZ = -Math.cos(this.heading);
 
-    // Surface query beneath Bram
     const surf = this.world.sampleSurface(this.pos.x, this.pos.z, this.nearestIdx);
     this.nearestIdx = surf.nearestFrameIndex;
     this.onViaduct = surf.isViaduct;
-    this.currentS = this.world.spline.frames[this.nearestIdx].s;
+    this.currentS = surf.s;
 
-    // Gentle auto-guidance nudge so the player feels connected to the mountain corridor (still fully free-carve!)
-    const f = this.world.spline.frames[this.nearestIdx];
+    // Smooth downhill curve flow assist on the trail
     if (surf.onTrail && !this.fallingIntoChasm) {
       this.lastSafeIdx = Math.max(0, this.nearestIdx - 6);
-      const trackYaw = Math.atan2(-f.tangent.x, -f.tangent.z);
+      const trackYaw = Math.atan2(-surf.tangent.x, -surf.tangent.z);
       let yawDiff = trackYaw - this.heading;
       while (yawDiff > Math.PI) yawDiff -= Math.PI * 2;
       while (yawDiff < -Math.PI) yawDiff += Math.PI * 2;
       this.heading += yawDiff * Math.min(1, dt * (this.drifting ? 0.55 : 0.95));
     }
 
-    // Real Downhill Slope Gravity Acceleration!
+    // Slope gravity acceleration
     const slopeTanY = -(surf.normal.x * fwdX + surf.normal.z * fwdZ);
-    const downhillAccel = slopeTanY * 26.0;
-    const baseCruise = tuckHeld ? 36 : (brakeHeld ? 14 : 28);
-    const overdriveBonus = this.overdriveTimer > 0 ? 11 : 0;
-    const targetMinSpeed = this.boostTimer > 0 ? 40 : (19 + overdriveBonus);
+    const downhillAccel = THREE.MathUtils.clamp(slopeTanY * 22.0, -10, 18);
+    const baseCruise = tuckHeld ? 35 : (brakeHeld ? 13 : 26);
+    const overdriveBonus = this.overdriveTimer > 0 ? 10 : 0;
+    const minSpeed = this.boostTimer > 0 ? 38 : (18 + overdriveBonus);
 
-    this.speed += (downhillAccel + (baseCruise - this.speed) * 0.45) * dt;
-    if (this.speed < targetMinSpeed && !brakeHeld && !this.fallingIntoChasm) {
-      this.speed = THREE.MathUtils.lerp(this.speed, targetMinSpeed, dt * 1.4);
+    this.speed += (downhillAccel + (baseCruise - this.speed) * 0.52) * dt;
+    if (this.speed < minSpeed && !brakeHeld && !this.fallingIntoChasm) {
+      this.speed = THREE.MathUtils.lerp(this.speed, minSpeed, dt * 1.6);
     }
-    this.speed = THREE.MathUtils.clamp(this.speed, 10, 50);
+    this.speed = THREE.MathUtils.clamp(this.speed, 10, 48);
 
     // Move horizontally
-    this.pos.x += fwdX * this.speed * dt;
-    this.pos.z += fwdZ * this.speed * dt;
+    const stepX = -Math.sin(this.heading) * this.speed * dt;
+    const stepZ = -Math.cos(this.heading) * this.speed * dt;
+    this.pos.x += stepX;
+    this.pos.z += stepZ;
 
-    // Re-sample ground height at new XZ
     const nextSurf = this.world.sampleSurface(this.pos.x, this.pos.z, this.nearestIdx);
+    const trackYaw = Math.atan2(-nextSurf.tangent.x, -nextSurf.tangent.z);
+    let impactYaw = this.heading - trackYaw;
+    while (impactYaw > Math.PI) impactYaw -= Math.PI * 2;
+    while (impactYaw < -Math.PI) impactYaw += Math.PI * 2;
 
-    // Detect off-viaduct sheer drop!
-    if (f.isViaduct && !nextSurf.isViaduct && Math.abs(nextSurf.lateral) > f.halfWidth + 0.8) {
-      this.fallingIntoChasm = true;
-      this.airborne = true;
+    // --- PHYSICAL BOUNDARIES: NO CLIMBING MOUNTAINS & SOLID PARAPETS! ---
+    if (nextSurf.isViaduct || (this.world.spline.frames[nextSurf.nearestFrameIndex].isViaduct && Math.abs(nextSurf.lateral) < nextSurf.halfWidth + 2.5)) {
+      for (const side of [-1, 1] as const) {
+        const edge = nextSurf.halfWidth - 0.25;
+        if (side * nextSurf.lateral > edge) {
+          if (hasViaductParapet(nextSurf.localIdx, side)) {
+            // Solid stone parapet wall scrape & deflect!
+            const fNow = this.world.spline.sampleAtArcLength(nextSurf.s);
+            this.pos.x = fNow.pos.x + fNow.right.x * side * edge;
+            this.pos.z = fNow.pos.z + fNow.right.z * side * edge;
+            this.heading = trackYaw + side * 0.08;
+            this.speed *= 0.88;
+            this.camShake = Math.max(this.camShake, 0.22);
+            this.particles.spawnBurst(this.pos.clone().add(new THREE.Vector3(0, 0.7, 0)), 0xffcf70, 4, 5);
+          } else if (Math.abs(nextSurf.lateral) > nextSurf.halfWidth + 0.55) {
+            // Open crumbled viaduct gap -> real chasm drop!
+            this.fallingIntoChasm = true;
+            this.airborne = true;
+          }
+        }
+      }
+    } else {
+      // Non-viaduct LEFT uphill snow-berm & mountain rock wall!
+      if (nextSurf.lateral < -nextSurf.halfWidth * 0.78) {
+        const fNow = this.world.spline.sampleAtArcLength(nextSurf.s);
+        // Banked snow-berm gently steers Bram back onto the trail!
+        this.heading -= 1.35 * dt;
+        const maxLeft = -nextSurf.halfWidth - 1.35;
+        if (nextSurf.lateral < maxLeft) {
+          if (Math.abs(impactYaw) > 0.62 && this.speed > 20) {
+            this.pos.x = fNow.pos.x + fNow.right.x * (maxLeft + 0.5);
+            this.pos.z = fNow.pos.z + fNow.right.z * (maxLeft + 0.5);
+            this.triggerCrash('CRASHED INTO CLIFF!');
+          } else {
+            // Smooth wall-scrape deflection parallel to trail
+            this.pos.x = fNow.pos.x + fNow.right.x * maxLeft;
+            this.pos.z = fNow.pos.z + fNow.right.z * maxLeft;
+            this.heading = trackYaw - 0.06;
+            this.speed *= 0.84;
+            this.particles.spawnPuff(this.pos.clone(), new THREE.Vector3(0, 1.5, 0), 1.35);
+          }
+        }
+      } else if (nextSurf.lateral > nextSurf.halfWidth + 0.85) {
+        // Sheer RIGHT Geirangerfjord cliff drop-off!
+        this.fallingIntoChasm = true;
+        this.airborne = true;
+      }
     }
 
-    // Jump Ramp Kickers!
+    // Re-query surface after boundary clamps
+    const finalSurf = this.world.sampleSurface(this.pos.x, this.pos.z, this.nearestIdx);
+
+    // Jump Ramp Kickers
     if (!this.airborne && !this.fallingIntoChasm) {
       for (const r of this.world.props.ramps) {
         const dx = this.pos.x - r.pos.x;
@@ -326,7 +467,8 @@ export class FreeCarveController {
           const across = Math.abs(dx * r.right.x + dz * r.right.z);
           if (along > -1.8 && along < 2.2 && across < r.halfWidth) {
             this.airborne = true;
-            this.vy = 18.5 + this.speed * 0.16;
+            this.airTime = 0;
+            this.vy = 18.2 + this.speed * 0.14;
             this.audio.playBoost();
             this.onPopup('🚀 BIG AIR!', '#7de2ff');
           }
@@ -334,103 +476,132 @@ export class FreeCarveController {
       }
     }
 
-    // Vertical Physics & Slope-Matched Landings
+    // Grounded Spring-Damper vs. Real Airborne Freefall
     if (this.airborne || this.fallingIntoChasm) {
-      this.vy -= 30.0 * dt;
+      this.airTime += dt;
+      this.vy -= 29.0 * dt;
       this.pos.y += this.vy * dt;
 
-      // Mid-air pitch control (W/S or Up/Down)
       if (this.keys.has('KeyW') || this.keys.has('ArrowUp')) this.pitch = Math.min(0.45, this.pitch + dt * 2.2);
       else if (this.keys.has('KeyS') || this.keys.has('ArrowDown')) this.pitch = Math.max(-0.5, this.pitch - dt * 2.2);
       else this.pitch = THREE.MathUtils.lerp(this.pitch, Math.atan2(this.vy, this.speed) * 0.6, dt * 3);
 
-      // Rope-Bell Rescue if Bram plunges > 24m below trail!
-      if (this.pos.y < f.pos.y - 24 || this.pos.y < 2) {
+      const trailRefY = this.world.spline.frames[this.nearestIdx].pos.y;
+      if (this.pos.y < trailRefY - 26 || this.pos.y < 6) {
         this.rescueToSafeAnchor();
-      } else if (!this.fallingIntoChasm && this.pos.y <= nextSurf.height) {
+      } else if (!this.fallingIntoChasm && this.airTime > 0.12 && this.vy < 0 && this.pos.y <= finalSurf.height) {
         const slopePitch = Math.atan2(slopeTanY, 1.0);
         const pitchErr = Math.abs(this.pitch - slopePitch);
-        this.pos.y = nextSurf.height;
+        this.pos.y = finalSurf.height;
         this.vy = 0;
         this.airborne = false;
-        this.camLandDip = -0.55;
-        this.particles.spawnPuff(this.pos.clone(), new THREE.Vector3(0, 1.2, 0), 1.8);
-        if (pitchErr < 0.28) {
+        this.suspVel = -5.5; // Crisp knee-compression landing dip!
+        this.particles.spawnPuff(this.pos.clone(), new THREE.Vector3(0, 1.1, 0), 1.7);
+        if (pitchErr < 0.30) {
           this.cleanLandings++;
           this.stokeFlame(16);
-          this.speed = Math.min(50, this.speed + 6.5);
+          this.speed = Math.min(48, this.speed + 6.0);
           this.audio.playCleanLand();
           this.onPopup('✦ CLEAN LANDING +25%!', '#34e89e');
         }
         if (this.jumpBuffer > 0) this.doJump();
       }
     } else {
-      // Smoothly hug real DEM slope & launch off sudden steep drop-offs!
-      const drop = this.pos.y - nextSurf.height;
-      if (drop > 2.2) {
-        this.airborne = true;
-      } else {
-        this.pos.y = nextSurf.height;
-        this.vy = 0;
-        this.pitch = slopeTanY * 0.65;
+      // Locked smoothly onto exact analytical trail/viaduct surface (ZERO twitchy bounces!)
+      this.pos.y = finalSurf.height;
+      this.vy = 0;
+      this.pitch = slopeTanY * 0.62;
+    }
+
+    // --- Trail Obstacle & Forest Tree Collisions ---
+    const clearance = this.pos.y - finalSurf.height;
+    for (const obs of this.world.props.obstacles) {
+      if (obs.smashed) continue;
+      const dx = this.pos.x - obs.pos.x;
+      const dz = this.pos.z - obs.pos.z;
+      if (dx * dx + dz * dz > 16) continue;
+      const along = Math.abs(dx * obs.tangent.x + dz * obs.tangent.z);
+      const across = Math.abs(dx * obs.right.x + dz * obs.right.z);
+      if (along < obs.halfLen + 0.45 && across < obs.halfWidth + 0.35) {
+        if (obs.kind === 'log' && clearance > 0.58) continue; // Clean jump over fallen log!
+        if (this.overdriveTimer > 0 && obs.kind !== 'boulder') {
+          obs.smashed = true; obs.mesh.visible = false;
+          this.bells += 3; this.camShake = 0.25;
+          this.audio.playBell(this.bells);
+          this.onPopup('✦ +3 OVERDRIVE SMASH!', '#34e89e');
+          this.particles.spawnBurst(obs.pos.clone().add(new THREE.Vector3(0, 0.8, 0)), 0x34e89e, 14, 7);
+          continue;
+        }
+        obs.smashed = obs.kind !== 'boulder';
+        if (obs.smashed) obs.mesh.visible = false;
+        this.triggerCrash(obs.kind === 'log' ? 'CLIPPED A PINE LOG!' : obs.kind === 'boulder' ? 'HIT A BOULDER!' : 'SMASHED CRATES!');
+        break;
       }
     }
 
-    // Cliff-Skimming Danger = Fuel!
-    this.cliffSkim = !this.airborne && !this.fallingIntoChasm && nextSurf.cliffDist < 1.55;
+    // Nearby tree trunk colliders
+    for (const tr of this.world.props.treeColliders) {
+      const dx = this.pos.x - tr.x;
+      const dz = this.pos.z - tr.z;
+      const rSum = tr.radius + 0.45;
+      if (dx * dx + dz * dz < rSum * rSum) {
+        this.triggerCrash('HIT A SPRUCE TREE!');
+        break;
+      }
+    }
+
+    // Cliff-Skimming fuel reward
+    this.cliffSkim = !this.airborne && !this.fallingIntoChasm && finalSurf.cliffDist < 1.5;
     if (this.cliffSkim) {
-      this.stokeFlame(dt * 24);
+      this.stokeFlame(dt * 22);
       if (this.skimPopupCd <= 0) {
         this.skimPopupCd = 1.6;
         this.onPopup('🔥 CLIFF SKIM!', '#ffaa44');
-        this.particles.spawnBurst(this.pos.clone().add(new THREE.Vector3(0, 0.4, 0)), 0xffaa44, 6, 6);
+        this.particles.spawnBurst(this.pos.clone().add(new THREE.Vector3(0, 0.4, 0)), 0xffaa44, 5, 5);
       }
     }
 
-    // Lantern Flame Drain & Aurora Overdrive Countdown
+    // Lantern Flame drain & Overdrive countdown
     if (this.overdriveTimer > 0) {
       this.overdriveTimer -= dt;
       this.flame = Math.max(0, (this.overdriveTimer / 7.0) * 100);
       if (this.overdriveTimer <= 0) this.flame = 55;
     } else {
-      this.flame = Math.max(8, this.flame - dt * 2.5);
+      this.flame = Math.max(8, this.flame - dt * 2.4);
     }
 
-    // Collect Yule Bells (magnetized lightly as Bram carves past)
+    // Collect Yule Bells
     for (const b of this.world.props.bells) {
       if (b.collected) continue;
-      const d2 = this.pos.distanceToSquared(b.pos);
-      if (d2 < 11.5) {
-        b.collected = true;
-        b.mesh.visible = false;
-        this.bells++;
-        this.stokeFlame(7);
+      if (this.pos.distanceToSquared(b.pos) < 12.0) {
+        b.collected = true; b.mesh.visible = false;
+        this.bells++; this.stokeFlame(7);
         this.audio.playBell(this.bells);
-        this.particles.spawnBurst(b.pos, 0xffd978, 8, 7);
+        this.particles.spawnBurst(b.pos, 0xffd978, 6, 5);
       }
     }
 
-    // Snow Roostertail Spray during carving / drifting
+    // Snow roostertail spray
     this.puffAccum += dt;
-    const rate = this.drifting ? 0.028 : 0.068;
+    const rate = this.drifting ? 0.03 : 0.072;
     if (!this.airborne && this.puffAccum >= rate) {
       this.puffAccum = 0;
       const back = this.pos.clone().add(new THREE.Vector3(-fwdX * 0.9, 0.15, -fwdZ * 0.9));
-      const sprayVel = new THREE.Vector3(-fwdX * 3 + (Math.random() - 0.5) * 2.5, 1.4 + Math.random() * 1.4, -fwdZ * 3);
-      this.particles.spawnPuff(back, sprayVel, this.drifting ? 1.55 : 0.85, this.driftTier === 2 ? 0xffdf99 : 0xeef6ff);
+      const sprayVel = new THREE.Vector3(-fwdX * 2.8 + (Math.random() - 0.5) * 2.2, 1.3 + Math.random() * 1.2, -fwdZ * 2.8);
+      this.particles.spawnPuff(back, sprayVel, this.drifting ? 1.45 : 0.8, this.driftTier === 2 ? 0xffdf99 : 0xeef6ff);
     }
 
-    // Check Finish — Great Yule Beacon Ignition!
+    // Great Yule Beacon Ignition!
     if (this.currentS >= this.world.spline.totalLength - 26) {
       this.mode = 'victory';
       this.world.viaducts.beaconLight.intensity = 65;
       (this.world.viaducts.beaconBeam.material as THREE.MeshBasicMaterial).opacity = 0.65;
       this.audio.playFanfare();
       this.onPopup('★ GREAT YULE BEACON LIT! ★', '#34e89e');
-      this.particles.spawnBurst(this.world.viaducts.beaconPos.clone().add(new THREE.Vector3(0, 26, 0)), 0xffd978, 42, 18);
+      this.particles.spawnBurst(this.world.viaducts.beaconPos.clone().add(new THREE.Vector3(0, 26, 0)), 0xffd978, 36, 16);
     }
 
-    // Update Bram Rig
+    // Update articulated Bram rig
     this.bram.root.position.copy(this.pos);
     this.bram.root.rotation.set(0, this.heading, 0);
     this.bram.update(
@@ -441,48 +612,58 @@ export class FreeCarveController {
       this.airborne,
       this.pitch,
       this.flame / 100,
-      this.shieldTimer > 0
+      this.shieldTimer > 0,
+      this.suspY,
+      tuckHeld,
+      0
     );
 
-    // Update Camera (3rd-Person Low Dynamic Chase OR 1st-Person GoPro Tomte POV!)
-    this.camLandDip = THREE.MathUtils.lerp(this.camLandDip, 0, dt * 8);
-    if (this.camShake > 0) this.camShake = Math.max(0, this.camShake - dt * 1.6);
+    this.updateCamera(dt, fwdX, fwdZ);
     const speedNorm = THREE.MathUtils.clamp((this.speed - 14) / 34, 0, 1);
-    const targetFov = (this.camView === '1p' ? 76 : 62) + speedNorm * 14 + (this.boostTimer > 0 ? 5 : 0);
-    this.camera.fov = THREE.MathUtils.lerp(this.camera.fov, targetFov, dt * 4);
-    this.camera.updateProjectionMatrix();
-
-    if (this.camView === '1p') {
-      this.camera.position.set(this.pos.x, this.pos.y + 1.82 + this.camLandDip * 0.4, this.pos.z);
-      this.camera.lookAt(this.pos.x + fwdX * 32, this.pos.y + 1.55 + this.pitch * 12, this.pos.z + fwdZ * 32);
-      this.camera.rotation.z = THREE.MathUtils.lerp(this.camera.rotation.z, -this.steerVisual * 0.08, dt * 8);
-    } else {
-      const camBack = 7.4 + speedNorm * 1.3;
-      const desiredCam = new THREE.Vector3(
-        this.pos.x - fwdX * camBack,
-        this.pos.y + 3.45 + this.camLandDip,
-        this.pos.z - fwdZ * camBack
-      );
-      this.camera.position.lerp(desiredCam, Math.min(1, dt * 8.5));
-      if (this.camShake > 0) {
-        this.camera.position.x += (Math.random() - 0.5) * this.camShake * 0.4;
-        this.camera.position.y += (Math.random() - 0.5) * this.camShake * 0.35;
-      }
-      this.camera.lookAt(this.pos.x + fwdX * 26, this.pos.y + 1.65, this.pos.z + fwdZ * 26);
-      this.camera.rotation.z = THREE.MathUtils.lerp(this.camera.rotation.z, -this.steerVisual * 0.045, dt * 8);
-    }
-
     this.audio.updateContinuous(speedNorm, this.drifting, this.cliffSkim, this.fallingIntoChasm);
     this.emitHud();
   }
 
+  private updateCamera(dt: number, fwdX: number, fwdZ: number): void {
+    if (this.camShake > 0) this.camShake = Math.max(0, this.camShake - dt * 1.8);
+    const speedNorm = THREE.MathUtils.clamp((this.speed - 14) / 34, 0, 1);
+    const targetFov = (this.camView === '1p' ? 76 : 62) + speedNorm * 13 + (this.boostTimer > 0 ? 5 : 0);
+    this.camera.fov = THREE.MathUtils.lerp(this.camera.fov, targetFov, dt * 4);
+    this.camera.updateProjectionMatrix();
+
+    this.camera.up.set(0, 1, 0);
+    if (this.camView === '1p') {
+      this.camRoll = THREE.MathUtils.lerp(this.camRoll, -this.steerVisual * 0.075, dt * 8);
+      this.camera.position.set(this.pos.x, this.pos.y + 1.82 + this.suspY * 0.45, this.pos.z);
+      this.camera.lookAt(this.pos.x + fwdX * 32, this.pos.y + 1.5 + this.pitch * 12, this.pos.z + fwdZ * 32);
+      this.camera.rotateZ(this.camRoll);
+    } else {
+      const camBack = 7.4 + speedNorm * 1.2;
+      const desired = new THREE.Vector3(
+        this.pos.x - fwdX * camBack,
+        this.pos.y + 3.45 + this.suspY * 0.5,
+        this.pos.z - fwdZ * camBack
+      );
+      this.camera.position.lerp(desired, Math.min(1, dt * 9));
+      if (this.camShake > 0) {
+        this.camera.position.x += (Math.random() - 0.5) * this.camShake * 0.45;
+        this.camera.position.y += (Math.random() - 0.5) * this.camShake * 0.35;
+      }
+      this.camRoll = THREE.MathUtils.lerp(this.camRoll, -this.steerVisual * 0.045, dt * 8);
+      this.camera.lookAt(this.pos.x + fwdX * 28, this.pos.y + 1.55, this.pos.z + fwdZ * 28);
+      this.camera.rotateZ(this.camRoll);
+    }
+  }
+
   private rescueToSafeAnchor(): void {
     const safe = this.world.spline.frames[Math.max(0, this.lastSafeIdx)];
-    this.pos.copy(safe.pos).add(new THREE.Vector3(0, 1.5, 0));
+    const yOff = safe.isViaduct ? 0.12 : sampleTrailCrossSection(0, safe.halfWidth);
+    this.pos.set(safe.pos.x, safe.pos.y + yOff + 0.6, safe.pos.z);
     this.heading = Math.atan2(-safe.tangent.x, -safe.tangent.z);
     this.vy = 0;
     this.speed = 18;
     this.airborne = false;
+    this.airTime = 0;
     this.fallingIntoChasm = false;
     this.shieldTimer = 2.0;
     this.rescues++;
@@ -506,6 +687,7 @@ export class FreeCarveController {
       onViaduct: this.onViaduct,
       rescues: this.rescues,
       cleanLandings: this.cleanLandings,
+      crashes: this.crashes,
       timeSec: this.elapsedRun,
       camView: this.camView
     });

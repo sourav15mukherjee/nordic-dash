@@ -164,6 +164,31 @@ async function bootstrap(): Promise<void> {
 
   const controller = new FreeCarveController(world, bram, camera, particles, audio, showPopup, updateHud);
 
+  // URL query param support for deterministic QA viewpoints (e.g. ?s=455)
+  const qS = new URLSearchParams(window.location.search).get('s');
+  if (qS !== null && !Number.isNaN(Number(qS))) {
+    titleEl.classList.add('hidden');
+    hudEl.style.display = 'flex';
+    progHudEl.style.display = 'block';
+    controller.startRun();
+    controller.teleportToS(Number(qS));
+  }
+
+  // Deterministic QA helper to inspect any point along the 2.5km descent
+  (window as unknown as Record<string, unknown>).__nordicDebug = {
+    teleportToS: (s: number) => controller.teleportToS(s),
+    getState: () => ({
+      s: Math.round(controller.currentS),
+      y: Number(controller.pos.y.toFixed(2)),
+      speed: Number(controller.speed.toFixed(1)),
+      airborne: controller.airborne,
+      onViaduct: controller.onViaduct,
+      crashes: controller.crashes,
+      totalLength: Math.round(world.spline.totalLength),
+      viaducts: world.spline.viaducts
+    })
+  };
+
   document.getElementById('btn-start')!.addEventListener('click', () => {
     titleEl.classList.add('hidden');
     hudEl.style.display = 'flex';
@@ -188,9 +213,11 @@ async function bootstrap(): Promise<void> {
     pipeline.resize(window.innerWidth, window.innerHeight);
   });
 
-  // Hide loading screen & show dramatic fjord overlook title screen
+  // Hide loading screen & show title screen ONLY if not jumping straight to ?s=<meters>
   loaderEl.classList.add('hidden');
-  titleEl.classList.remove('hidden');
+  if (qS === null || Number.isNaN(Number(qS))) {
+    titleEl.classList.remove('hidden');
+  }
 
   const clock = new THREE.Clock();
   const loop = (): void => {

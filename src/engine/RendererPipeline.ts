@@ -73,10 +73,10 @@ export class RendererPipeline {
     this.fillLight.position.set(-40, 26, 30);
     scene.add(this.fillLight);
 
-    // Anchored solar disc for occluded GodRaysEffect
+    // Anchored solar disc for occluded GodRaysEffect (un-tonemapped warm glow!)
     this.sunMesh = new THREE.Mesh(
       new THREE.SphereGeometry(28, 20, 20),
-      new THREE.MeshBasicMaterial({ color: 0xffebb8, fog: false, transparent: true, opacity: 0.95 })
+      new THREE.MeshBasicMaterial({ color: 0xfff0cc, fog: false, toneMapped: false })
     );
     scene.add(this.sunMesh);
 

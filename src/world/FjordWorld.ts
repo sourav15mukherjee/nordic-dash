@@ -2,7 +2,8 @@ import * as THREE from 'three';
 import { AssetManager, type DEMData, type LoadedAssets } from '../engine/AssetManager';
 import { createFjordTerrainMaterial, type FjordShaderUniforms } from './FjordTerrainShader';
 import { buildFjordFoliageAndProps, type WorldProps } from './FjordFoliage';
-import { TrailSpline, WORLD_HALF, WORLD_SIZE } from './TrailSpline';
+import { buildTrailRibbon } from './TrailRibbon';
+import { sampleTrailCrossSection, TrailSpline, WORLD_HALF, WORLD_SIZE } from './TrailSpline';
 import { buildViaductMegastructures, type ViaductData } from './ViaductMegastructures';
 
 export interface SurfaceSample {
@@ -10,17 +11,24 @@ export interface SurfaceSample {
   normal: THREE.Vector3;
   isViaduct: boolean;
   onTrail: boolean;
-  cliffDist: number; // distance from drop-off edge (smaller = closer to sheer chasm!)
+  onBerm: boolean;
+  cliffDist: number;
   nearestFrameIndex: number;
   lateral: number;
+  halfWidth: number;
+  s: number;
+  tangent: THREE.Vector3;
+  right: THREE.Vector3;
+  bank: number;
+  localIdx: number;
 }
 
 /**
- * Orchestrates the entire real-world Geirangerfjord DEM terrain:
- * - Sculpted 360x360 DEM mesh with drivable cliffside singletrack + sheer fjord drop-off
- * - Open-chasm valley depressions beneath all 3 Dwarven Sky-Viaduct spans
- * - Reflective fjord water with drifting ice floes
- * - HDRI polar sky + shimmering Aurora Borealis overhead
+ * Tear-Free Real Geirangerfjord DEM World + Dedicated High-Res TrailRibbon:
+ * - Constant fjord orientation (RIGHT = deep turquoise fjord water, LEFT = snow mountains)
+ * - Smooth cosine viaduct abutment ramps (0.00m seam difference at bridge entries/exits!)
+ * - 2-pass 3x3 spatial heightfield smoothing outside the trail bed (ZERO sawtooth ridges!)
+ * - Analytical smooth trail height & normal in sampleSurface() (ZERO twitchy triangle creases!)
  */
 export class FjordWorld {
   public readonly spline = new TrailSpline();
@@ -53,23 +61,20 @@ export class FjordWorld {
         void main() {
           float h = clamp(vPos.y, 0.0, 1.0);
           vec3 colHorizon = vec3(0.84, 0.67, 0.56);
-          vec3 colMid     = vec3(0.24, 0.36, 0.52);
+          vec3 colMid     = vec3(0.24, 0.37, 0.54);
           vec3 colTop     = vec3(0.05, 0.11, 0.24);
           vec3 col = mix(colHorizon, colMid, smoothstep(0.0, 0.26, h));
           col = mix(col, colTop, smoothstep(0.22, 0.80, h));
 
-          // Low golden polar sun scattering glow
           vec3 sunDir = normalize(vec3(0.46, 0.27, -0.85));
           float sd = max(0.0, dot(vPos, sunDir));
           col += vec3(1.0, 0.80, 0.54) * pow(sd, 10.0) * 0.72;
           col += vec3(1.0, 0.96, 0.88) * pow(sd, 140.0) * 1.4;
 
-          // Twinkling arctic stars
           vec2 starUV = floor(vPos.xz / (vPos.y + 0.18) * 95.0);
           float st = step(0.995, hash(starUV));
           col += vec3(0.92, 0.96, 1.0) * st * (0.55 + 0.45 * sin(uTime * 2.5 + hash(starUV) * 40.0)) * smoothstep(0.2, 0.55, h);
 
-          // Shimmering Emerald-Cyan-Violet Aurora Borealis curtains!
           float mask = smoothstep(-0.05, -0.78, vPos.z) * smoothstep(0.14, 0.34, h) * smoothstep(0.9, 0.4, h);
           float w1 = sin(vPos.x * 4.5 + uTime * 0.32 + sin(vPos.x * 2.0 - uTime * 0.2) * 1.3);
           float r1 = exp(-pow((h - 0.42 - w1 * 0.08) * 10.5, 2.0));
@@ -79,7 +84,6 @@ export class FjordWorld {
           vec3 a2 = mix(vec3(0.26, 0.82, 1.0), vec3(0.72, 0.36, 1.0), clamp((h - 0.28) * 2.0, 0.0, 1.0));
           col += a1 * r1 * mask * 0.78 * uAuroraBoost;
           col += a2 * r2 * mask * 0.48 * uAuroraBoost;
-
           gl_FragColor = vec4(col, 1.0);
         }
       `
@@ -88,14 +92,14 @@ export class FjordWorld {
     this.skyMesh.frustumCulled = false;
     scene.add(this.skyMesh);
 
-    // 2. Sculpt Real Geirangerfjord DEM Height Grid + Corridor Grading
+    // 2. Sculpt Real Geirangerfjord DEM Height Grid using continuous polyline projection
     const res = this.gridRes;
-    this.heightGrid = new Float32Array(res * res);
+    const rawGrid = new Float32Array(res * res);
+    const roadLock = new Uint8Array(res * res);
     const trailMask = new Float32Array(res * res);
     const dem: DEMData = assets.dem;
     const demSpan = Math.max(100, dem.maxH - dem.minH);
 
-    // Pre-build coarse grid lookup for fast corridor carving
     const geo = new THREE.PlaneGeometry(WORLD_SIZE, WORLD_SIZE, res - 1, res - 1);
     geo.rotateX(-Math.PI / 2);
     const pos = geo.attributes.position;
@@ -106,61 +110,84 @@ export class FjordWorld {
       const u = (wx + WORLD_HALF) / WORLD_SIZE;
       const v = (wz + WORLD_HALF) / WORLD_SIZE;
 
-      // Normalized real Geirangerfjord elevation mapped to dramatic 0..380m scale
       const raw = AssetManager.sampleDEMBilinear(dem, u, v);
       const norm = Math.max(0, (raw - dem.minH) / demSpan);
-      let h = Math.pow(norm, 1.15) * 340 - 18;
+      let h = Math.pow(norm, 1.12) * 320 - 16;
 
-      // Nearest trail spline frame for seamless corridor grading
-      const near = this.spline.findNearest(wx, wz);
+      // Continuous polyline segment projection — zero Voronoi creases!
+      const near = this.spline.findClosestPoint(wx, wz);
       const f = near.frame;
       const absLat = Math.abs(near.lateral);
-      const sideSign = near.lateral >= 0 ? 1 : -1;
-      const isCliffSide = sideSign === f.cliffSide;
+      const isRightFjordSide = near.lateral > 0;
 
-      // Organic multi-octave noise so shoulders & cliffs never form flat ramps or sawtooth edges
-      const crag = Math.sin(wx * 0.045 + wz * 0.038) * 14.0
-                 + Math.sin(wx * 0.12 - wz * 0.095) * 6.5
-                 + Math.cos(wx * 0.28 + wz * 0.24) * 2.8;
+      // Subtle low-frequency organic rock noise (never high-freq aliasing)
+      const gentleNoise =
+        Math.sin(wx * 0.025 + wz * 0.022) * 9.0 +
+        Math.cos(wx * 0.052 - wz * 0.045) * 4.2;
 
       if (f.isViaduct) {
-        // Carve dramatic deep fjord gorge beneath every Sky-Viaduct!
-        const gorgeDepth = Math.min(h, f.pos.y - 125) + crag * 0.65;
-        const gorgeBlend = 1 - THREE.MathUtils.smoothstep(absLat, 18, 145);
-        h = THREE.MathUtils.lerp(h, Math.max(-8, gorgeDepth), gorgeBlend);
+        // Smooth cosine ramp: 0.00m at bridge abutments -> full 125m gorge at mid-span!
+        const gorgeDepth = Math.max(-14, f.pos.y - 128) + gentleNoise * 0.4;
+        const latFade = 1 - THREE.MathUtils.smoothstep(absLat, 12, 180);
+        const abutmentY = isRightFjordSide
+          ? THREE.MathUtils.lerp(f.pos.y - 1.2, Math.max(-14, h * 0.35), THREE.MathUtils.smoothstep(absLat, f.halfWidth + 2, f.halfWidth + 110))
+          : THREE.MathUtils.lerp(f.pos.y - 0.6, Math.max(f.pos.y + 6, h + 16), THREE.MathUtils.smoothstep(absLat, f.halfWidth + 2, f.halfWidth + 95));
+        h = THREE.MathUtils.lerp(abutmentY, gorgeDepth, f.gorgeFactor * latFade);
         trailMask[i] = 0;
+        if (absLat < f.halfWidth + 1.5 && f.gorgeFactor < 0.08) roadLock[i] = 1;
       } else {
-        // Within drivable singletrack -> exact smooth spline height
-        const roadBlend = 1 - THREE.MathUtils.smoothstep(absLat, f.halfWidth + 0.5, f.halfWidth + 4.5);
-        let desiredY = f.pos.y;
-        if (absLat <= f.halfWidth) {
-          const bankLift = (near.lateral / f.halfWidth) * f.bank * 1.4;
-          desiredY += bankLift;
-          trailMask[i] = 1 - THREE.MathUtils.smoothstep(absLat, f.halfWidth * 0.52, f.halfWidth + 0.5);
-        } else {
+        // Tuck DEM strictly slightly BELOW the dedicated TrailRibbon so zero z-fighting or blocking!
+        const underRoadY = f.pos.y - 0.55;
+        if (absLat <= f.halfWidth + 2.8) {
+          h = underRoadY;
+          roadLock[i] = 1;
+          trailMask[i] = 1 - THREE.MathUtils.smoothstep(absLat, f.halfWidth * 0.5, f.halfWidth + 1.2);
+        } else if (isRightFjordSide) {
+          // Right side: descends smoothly into deep turquoise Geirangerfjord water (y = -12m)!
+          const dropT = THREE.MathUtils.smoothstep(absLat, f.halfWidth + 2.8, f.halfWidth + 125);
+          const fjordFloor = -14;
+          h = THREE.MathUtils.lerp(underRoadY, fjordFloor, dropT) + gentleNoise * dropT * 0.7;
           trailMask[i] = 0;
-        }
-
-        if (absLat <= f.halfWidth + 3.0) {
-          h = THREE.MathUtils.lerp(h, desiredY, roadBlend);
-        } else if (isCliffSide) {
-          // Organic rocky Geirangerfjord chasm drop-off (wider transition = zero sawtooth wall!)
-          const jitterLat = Math.max(0, absLat + crag * 0.22);
-          const dropT = THREE.MathUtils.smoothstep(jitterLat, f.halfWidth + 4.5, f.halfWidth + 95);
-          const chasmFloor = Math.max(-10, f.pos.y - 175) + crag * 0.85;
-          h = THREE.MathUtils.lerp(desiredY - 1.0, Math.min(h * 0.45, chasmFloor), dropT);
         } else {
-          // Blend organically into the real Geirangerfjord DEM mountain peaks (no flat ramp wall!)
-          const riseT = THREE.MathUtils.smoothstep(absLat, f.halfWidth + 4.0, f.halfWidth + 68);
-          const naturalMountain = Math.max(f.pos.y + 8 + crag * 1.1, h + 18 + crag * 0.9);
-          h = THREE.MathUtils.lerp(desiredY, naturalMountain, riseT);
+          // Left side: rises organically into snow-capped Geirangerfjord mountains!
+          const riseT = THREE.MathUtils.smoothstep(absLat, f.halfWidth + 2.8, f.halfWidth + 135);
+          const targetPeak = Math.max(f.pos.y + 18, h + 22) + gentleNoise;
+          h = THREE.MathUtils.lerp(underRoadY, targetPeak, riseT);
+          trailMask[i] = 0;
         }
       }
 
-      pos.setY(i, h);
-      this.heightGrid[i] = h;
+      rawGrid[i] = h;
     }
 
+    // 2-Pass 3x3 Spatial Smoothing Filter outside roadbed -> ZERO sawtooth ridges!
+    let src = rawGrid;
+    let dst = new Float32Array(res * res);
+    for (let pass = 0; pass < 2; pass++) {
+      for (let z = 0; z < res; z++) {
+        for (let x = 0; x < res; x++) {
+          const idx = z * res + x;
+          if (roadLock[idx] === 1 || x === 0 || z === 0 || x === res - 1 || z === res - 1) {
+            dst[idx] = src[idx];
+            continue;
+          }
+          const avg =
+            src[idx] * 4 +
+            src[idx - 1] + src[idx + 1] +
+            src[idx - res] + src[idx + res] +
+            (src[idx - res - 1] + src[idx - res + 1] + src[idx + res - 1] + src[idx + res + 1]) * 0.5;
+          dst[idx] = avg / 10;
+        }
+      }
+      const swap = src;
+      src = dst;
+      dst = swap;
+    }
+    this.heightGrid = src;
+
+    for (let i = 0; i < pos.count; i++) {
+      pos.setY(i, this.heightGrid[i]);
+    }
     geo.setAttribute('aTrailMask', new THREE.BufferAttribute(trailMask, 1));
     geo.computeVertexNormals();
 
@@ -176,34 +203,37 @@ export class FjordWorld {
     terrainMesh.castShadow = true;
     scene.add(terrainMesh);
 
-    // 3. Reflective Geirangerfjord Water Plane + Drifting Ice Floes
+    // 3. Dedicated Ultra-Smooth High-Res Trail & Snow-Berm Ribbon + Nordic Guide Poles!
+    buildTrailRibbon(scene, this.spline, assets.pbr.trail, assets.pbr.wood);
+
+    // 4. Reflective Turquoise Geirangerfjord Water Plane (visible down the right chasm!)
     const waterMat = new THREE.MeshStandardMaterial({
-      color: 0x0b3954,
+      color: 0x0d4f6c,
       normalMap: assets.pbr.snow.normalMap,
-      normalScale: new THREE.Vector2(0.18, 0.18),
+      normalScale: new THREE.Vector2(0.16, 0.16),
       roughness: 0.14,
-      metalness: 0.65
+      metalness: 0.68
     });
     this.waterMesh = new THREE.Mesh(new THREE.PlaneGeometry(WORLD_SIZE * 1.4, WORLD_SIZE * 1.4), waterMat);
     this.waterMesh.rotation.x = -Math.PI / 2;
-    this.waterMesh.position.y = 4.0;
+    this.waterMesh.position.y = 8.0;
     this.waterMesh.receiveShadow = true;
     scene.add(this.waterMesh);
 
-    // 4. Build Dwarven Sky-Viaducts, Vista Megastructures & Great Yule Beacon
+    // 5. Authentic Nordic Stone & Timber Sky-Viaducts + Vista Megastructures + Beacon
     this.viaducts = buildViaductMegastructures(scene, this.spline, assets.pbr.stone, assets.pbr.wood);
 
-    // 5. Build 22,000+ GPU Grass Blades, 1,400+ Alpha-Cutout Pine Trees, Boulders, Ramps & Bells
+    // 6. Slope-Filtered Alpha-Cutout Spruce Trees, Soft Tundra Tuft Cards, Obstacles & Bells
     this.props = buildFjordFoliageAndProps(
       scene,
       this.spline,
       (x, z) => this.sampleTerrainHeight(x, z),
+      (x, z) => this.sampleTerrainNormal(x, z),
       assets.pbr.rock,
       assets.pbr.wood
     );
   }
 
-  /** Bilinear height query on the sculpted DEM height grid */
   sampleTerrainHeight(wx: number, wz: number): number {
     const res = this.gridRes;
     const u = Math.max(0, Math.min(1, (wx + WORLD_HALF) / WORLD_SIZE)) * (res - 1);
@@ -222,64 +252,113 @@ export class FjordWorld {
     return (h00 + (h10 - h00) * fx) * (1 - fy) + (h01 + (h11 - h01) * fx) * fy;
   }
 
-  /** Unified physics surface query (combines DEM terrain + Sky-Viaduct decks!) */
-  sampleSurface(wx: number, wz: number, hintIdx = -1): SurfaceSample {
-    const near = this.spline.findNearest(wx, wz, hintIdx);
-    const f = near.frame;
-    const absLat = Math.abs(near.lateral);
-
-    if (f.isViaduct && absLat <= f.halfWidth + 0.72) {
-      return {
-        height: f.pos.y,
-        normal: f.normal.clone(),
-        isViaduct: true,
-        onTrail: true,
-        cliffDist: f.halfWidth + 0.72 - absLat,
-        nearestFrameIndex: f.index,
-        lateral: near.lateral
-      };
-    }
-
-    // Finite-difference DEM normal
-    const eps = 1.2;
+  sampleTerrainNormal(wx: number, wz: number): THREE.Vector3 {
+    const eps = 2.0;
     const hL = this.sampleTerrainHeight(wx - eps, wz);
     const hR = this.sampleTerrainHeight(wx + eps, wz);
     const hD = this.sampleTerrainHeight(wx, wz - eps);
     const hU = this.sampleTerrainHeight(wx, wz + eps);
-    const normal = new THREE.Vector3(hL - hR, eps * 2, hD - hU).normalize();
-    const h = this.sampleTerrainHeight(wx, wz);
+    return new THREE.Vector3(hL - hR, eps * 2, hD - hU).normalize();
+  }
 
-    // Distance to sheer cliff edge on the drop-off side
-    const onCliffSide = (near.lateral >= 0 ? 1 : -1) === f.cliffSide;
-    const cliffDist = onCliffSide ? Math.max(0, f.halfWidth + 0.85 - absLat) : 99;
+  /**
+   * Unified smooth analytical surface query:
+   * On the trail or viaduct, returns EXACT analytical ribbon/deck height + smooth normal
+   * so skis NEVER twitch or launch off coarse DEM triangle creases!
+   */
+  sampleSurface(wx: number, wz: number, hintIdx = -1): SurfaceSample {
+    const near = this.spline.findClosestPoint(wx, wz, hintIdx);
+    const f = near.frame;
+    const absLat = Math.abs(near.lateral);
 
+    let localIdx = 0;
+    if (f.isViaduct) {
+      const span = this.spline.viaducts[f.viaductId];
+      if (span) localIdx = f.index - span.startIdx;
+    }
+
+    // Drivable Stone Sky-Viaduct Deck (exact flush match with trail!)
+    if (f.isViaduct && absLat <= f.halfWidth + 0.72) {
+      return {
+        height: f.pos.y + 0.12,
+        normal: f.normal.clone(),
+        isViaduct: true,
+        onTrail: true,
+        onBerm: false,
+        cliffDist: f.halfWidth + 0.72 - absLat,
+        nearestFrameIndex: f.index,
+        lateral: near.lateral,
+        halfWidth: f.halfWidth,
+        s: f.s,
+        tangent: f.tangent,
+        right: f.right,
+        bank: f.bank,
+        localIdx
+      };
+    }
+
+    // Smooth Analytical Trail + Uphill Snow-Berm Ribbon!
+    if (!f.isViaduct && absLat <= f.halfWidth + 1.65) {
+      const bankLift = (near.lateral / f.halfWidth) * f.bank * 1.4;
+      const h = f.pos.y + bankLift + sampleTrailCrossSection(near.lateral, f.halfWidth);
+      const eps = 0.25;
+      const hL = sampleTrailCrossSection(near.lateral - eps, f.halfWidth);
+      const hR = sampleTrailCrossSection(near.lateral + eps, f.halfWidth);
+      const dHdLat = (hR - hL) / (eps * 2) + (f.bank * 1.4) / f.halfWidth;
+      const n = f.normal.clone().addScaledVector(f.right, -dHdLat).normalize();
+      const cliffDist = near.lateral > 0 ? Math.max(0, f.halfWidth + 0.65 - near.lateral) : 99;
+
+      return {
+        height: h,
+        normal: n,
+        isViaduct: false,
+        onTrail: true,
+        onBerm: near.lateral < -f.halfWidth * 0.78,
+        cliffDist,
+        nearestFrameIndex: f.index,
+        lateral: near.lateral,
+        halfWidth: f.halfWidth,
+        s: f.s,
+        tangent: f.tangent,
+        right: f.right,
+        bank: f.bank,
+        localIdx
+      };
+    }
+
+    // Off-trail terrain (chasm drop-off or distant mountain)
     return {
-      height: h,
-      normal,
+      height: this.sampleTerrainHeight(wx, wz),
+      normal: this.sampleTerrainNormal(wx, wz),
       isViaduct: false,
-      onTrail: absLat <= f.halfWidth + 0.85,
-      cliffDist,
+      onTrail: false,
+      onBerm: false,
+      cliffDist: 0,
       nearestFrameIndex: f.index,
-      lateral: near.lateral
+      lateral: near.lateral,
+      halfWidth: f.halfWidth,
+      s: f.s,
+      tangent: f.tangent,
+      right: f.right,
+      bank: f.bank,
+      localIdx
     };
   }
 
   update(dt: number, elapsed: number, playerPos: THREE.Vector3, auroraBoost = 1.0): void {
-    this.skyMesh.position.copy(playerPos); // Never clip sky dome at any distance!
+    this.skyMesh.position.copy(playerPos);
     this.skyUniforms.uTime.value = elapsed;
     this.skyUniforms.uAuroraBoost.value = auroraBoost;
     this.terrainUniforms.uTime.value = elapsed;
     this.props.grassUniforms.uTime.value = elapsed;
     this.props.grassUniforms.uPlayerPos.value.copy(playerPos);
 
-    // Subtle fjord water shimmer
     const wm = this.waterMesh.material as THREE.MeshStandardMaterial;
     if (wm.normalMap) {
       wm.normalMap.offset.x += dt * 0.015;
       wm.normalMap.offset.y += dt * 0.01;
     }
 
-    // Flutter viaduct banners & flicker braziers
     for (let i = 0; i < this.viaducts.flags.length; i++) {
       this.viaducts.flags[i].rotation.x = Math.sin(elapsed * 4.5 + i * 1.1) * 0.16;
     }
@@ -288,8 +367,6 @@ export class FjordWorld {
       const sc = 0.88 + Math.sin(elapsed * 12 + i * 2.1) * 0.16;
       fl.scale.set(sc, sc * 1.18, sc);
     }
-
-    // Spin beacon fire
     this.viaducts.beaconFire.rotation.y += dt * 1.6;
   }
 }
