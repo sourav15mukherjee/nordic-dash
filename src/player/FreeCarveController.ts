@@ -1,6 +1,14 @@
 import * as THREE from 'three';
 import type { AudioEngine } from '../engine/AudioEngine';
 import type { ParticlePool } from '../engine/ParticlePool';
+import {
+  type AvalancheWall,
+  type DifficultyMode,
+  type GearDef,
+  getGearDef,
+  type GhostRacer,
+  type GhostSample
+} from '../game/Progression';
 import type { FjordWorld } from '../world/FjordWorld';
 import type { ReindeerHerds } from '../world/ReindeerHerds';
 import type { RidePickups, RideType } from '../world/RidePickups';
@@ -8,8 +16,24 @@ import type { RivalCouriers } from '../world/RivalCouriers';
 import { hasViaductParapet, sampleTrailCrossSection } from '../world/TrailSpline';
 import type { BramRig } from './BramRig';
 
-export type GameMode = 'title' | 'playing' | 'paused' | 'victory';
+export type GameMode = 'title' | 'playing' | 'paused' | 'victory' | 'gameover';
 export type CameraView = '3p' | '1p';
+
+export interface RunOutcome {
+  won: boolean;
+  reason: string;
+  rank: number;
+  timeSec: number;
+  bells: number;
+  cleanLandings: number;
+  crashes: number;
+  rescues: number;
+  gatesHit: number;
+  ridesUsed: number;
+  difficulty: DifficultyMode;
+  distanceM: number;
+  ghostSamples: GhostSample[];
+}
 
 export interface HudSnapshot {
   mode: GameMode;
@@ -19,6 +43,8 @@ export interface HudSnapshot {
   progress: number;
   bells: number;
   flame: number;
+  lives: number;
+  maxLives: number;
   driftTier: 0 | 1 | 2;
   overdrive: boolean;
   cliffSkim: boolean;
@@ -26,6 +52,7 @@ export interface HudSnapshot {
   rescues: number;
   cleanLandings: number;
   crashes: number;
+  gatesHit: number;
   timeSec: number;
   camView: CameraView;
   rank: number;
@@ -37,6 +64,9 @@ export interface HudSnapshot {
   rideTimer: number;
   ridesUsed: number;
   rivalsOvertaken: number;
+  avalancheGapM: number | null;
+  gameOverReason: string;
+  difficulty: DifficultyMode;
   rivalProgress: { name: string; colorHex: string; progress: number }[];
 }
 
@@ -71,10 +101,17 @@ export class FreeCarveController {
 
   public mode: GameMode = 'title';
   public camView: CameraView = '3p';
+  public autopilot = false;
   public bells = 0;
   public rescues = 0;
   public cleanLandings = 0;
   public crashes = 0;
+  public gatesHit = 0;
+  public lives = 3;
+  public maxLives = 3;
+  public difficulty: DifficultyMode = 'story';
+  public gear: GearDef = getGearDef('starter');
+  public gameOverReason = '';
   public elapsedRun = 0;
   public currentS = 0;
   public rank = 4;
@@ -87,6 +124,9 @@ export class FreeCarveController {
   public ridesUsed = 0;
   public rivalsOvertaken = 0;
   private rivalProgress: { name: string; colorHex: string; progress: number }[] = [];
+  private recordedGhost: GhostSample[] = [];
+  private ghostRecordAccum = 0;
+  private runFinishedReported = false;
 
   private nearestIdx = 0;
   private lastSafeIdx = 0;
@@ -110,12 +150,15 @@ export class FreeCarveController {
     private rivals: RivalCouriers,
     private herds: ReindeerHerds,
     private rides: RidePickups,
+    private ghost: GhostRacer,
+    private avalanche: AvalancheWall,
     private camera: THREE.PerspectiveCamera,
     private particles: ParticlePool,
     private audio: AudioEngine,
     private onPopup: (text: string, color: string) => void,
     private onStory: (actTitle: string, line: string) => void,
-    private onHud: (snap: HudSnapshot) => void
+    private onHud: (snap: HudSnapshot) => void,
+    private onRunEnd: (outcome: RunOutcome) => void
   ) {
     this.camera.add(this.bram.fpRig);
     this.resetToStart();
@@ -134,6 +177,9 @@ export class FreeCarveController {
     if (e.code === 'KeyP' || e.code === 'Escape') {
       if (this.mode === 'playing') this.mode = 'paused';
       else if (this.mode === 'paused') this.mode = 'playing';
+    }
+    if (e.code === 'KeyR' && (this.mode === 'playing' || this.mode === 'paused' || this.mode === 'gameover')) {
+      this.startRun();
     }
     if (e.code === 'Space' && this.mode === 'playing' && this.crashTimer <= 0) {
       if (!this.airborne && !this.fallingIntoChasm) this.doJump();
@@ -184,14 +230,36 @@ export class FreeCarveController {
     this.camera.lookAt(this.pos.x + fwdX * 28, this.pos.y + 1.55, this.pos.z + fwdZ * 28);
   }
 
+  configureLoadout(difficulty: DifficultyMode, gear: GearDef, bestGhost: GhostSample[]): void {
+    this.difficulty = difficulty;
+    this.gear = gear;
+    this.ghost.setSamples(bestGhost);
+  }
+
+  resume(): void {
+    if (this.mode === 'paused') this.mode = 'playing';
+  }
+
+  returnToTitle(): void {
+    this.resetToStart();
+    this.mode = 'title';
+  }
+
   startRun(): void {
     this.audio.init();
     this.resetToStart();
     this.mode = 'playing';
-    this.speed = 18;
+    this.speed = 19;
     this.bram.fpRig.visible = this.camView === '1p';
     this.audio.startAmbient(() => this.mode === 'playing');
     this.onPopup('✦ LIGHT THE GREAT YULE BEACON! ✦', '#ffd978');
+    this.firedStory.add('act1');
+    this.onStory(
+      'ACT I · SUNLIT TIMBERLINE',
+      this.difficulty === 'hardcore'
+        ? 'FROSTBITE HARDCORE: 1 Life, relentless rivals! Keep your Lantern alive and outrun the storm!'
+        : 'The Solstice Bell tolls soon! Outrun the 3 rival couriers and relight the Great Yule Beacon.'
+    );
   }
 
   resetToStart(): void {
@@ -208,7 +276,10 @@ export class FreeCarveController {
     this.driftCharge = 0;
     this.driftTier = 0;
     this.boostTimer = 0;
-    this.flame = 85;
+    this.flame = this.gear.id === 'aurora' ? 100 : 88;
+    this.maxLives = this.difficulty === 'hardcore' ? 1 : 3;
+    this.lives = this.maxLives;
+    this.gameOverReason = '';
     this.overdriveTimer = 0;
     this.cliffSkim = false;
     this.fallingIntoChasm = false;
@@ -224,6 +295,7 @@ export class FreeCarveController {
     this.rescues = 0;
     this.cleanLandings = 0;
     this.crashes = 0;
+    this.gatesHit = 0;
     this.elapsedRun = 0;
     this.rank = 4;
     this.drafting = false;
@@ -236,6 +308,9 @@ export class FreeCarveController {
     this.rivalsOvertaken = 0;
     this.crestLaunchCd = 0;
     this.draftPopupCd = 0;
+    this.recordedGhost = [];
+    this.ghostRecordAccum = 0;
+    this.runFinishedReported = false;
     this.firedStory.clear();
 
     for (const b of this.world.props.bells) { b.collected = false; b.mesh.visible = true; }
@@ -244,6 +319,7 @@ export class FreeCarveController {
     this.rivals.reset();
     this.herds.reset();
     this.rides.reset();
+    this.avalanche.reset();
     this.bram.root.position.copy(this.pos);
     this.bram.root.rotation.set(0, this.heading, 0);
   }
@@ -259,17 +335,49 @@ export class FreeCarveController {
   }
 
   private triggerCrash(reason: string): void {
-    if (this.crashTimer > 0 || this.shieldTimer > 0) return;
+    if (this.crashTimer > 0 || this.shieldTimer > 0 || this.mode !== 'playing') return;
     this.crashTimer = 1.3;
     this.crashes++;
     this.drifting = false;
     this.driftCharge = 0;
     this.driftTier = 0;
-    this.camShake = 0.65;
-    this.flame = Math.max(12, this.flame - 14);
+    this.camShake = 0.72;
+    const flamePenalty = this.difficulty === 'hardcore' ? 34 : 24;
+    this.flame = Math.max(0, this.flame - flamePenalty);
     this.audio.playFelt(45, 0.09, 0.6);
-    this.onPopup(`💥 ${reason}`, '#ff7676');
+    this.onPopup(`💥 ${reason} (-${flamePenalty}% FLAME)`, '#ff7676');
     this.particles.spawnBurst(this.pos.clone().add(new THREE.Vector3(0, 0.8, 0)), 0xffffff, 22, 9);
+    if (this.flame <= 0) {
+      this.triggerGameOver('LANTERN EXTINGUISHED — FROZEN ON THE RIDGE');
+    }
+  }
+
+  private triggerGameOver(reason: string): void {
+    if (this.mode !== 'playing') return;
+    this.mode = 'gameover';
+    this.gameOverReason = reason;
+    this.audio.playFelt(38, 0.14, 0.8);
+    this.reportRunEnd(false, reason);
+  }
+
+  private reportRunEnd(won: boolean, reason: string): void {
+    if (this.runFinishedReported) return;
+    this.runFinishedReported = true;
+    this.onRunEnd({
+      won,
+      reason,
+      rank: this.rank,
+      timeSec: this.elapsedRun,
+      bells: this.bells,
+      cleanLandings: this.cleanLandings,
+      crashes: this.crashes,
+      rescues: this.rescues,
+      gatesHit: this.gatesHit,
+      ridesUsed: this.ridesUsed,
+      difficulty: this.difficulty,
+      distanceM: Math.round(this.currentS),
+      ghostSamples: this.recordedGhost
+    });
   }
 
   private triggerBoost(power: number, label: string, color: string): void {
@@ -286,8 +394,8 @@ export class FreeCarveController {
     if (this.overdriveTimer > 0) return;
     this.flame = Math.min(100, this.flame + amount);
     if (this.flame >= 100) {
-      this.overdriveTimer = 7.0;
-      this.speed = Math.min(48, this.speed + 7);
+      this.overdriveTimer = this.gear.overdriveDur;
+      this.speed = Math.min(54, this.speed + 7);
       this.audio.playFanfare();
       this.onPopup('✦ AURORA OVERDRIVE! ✦', '#34e89e');
       this.particles.spawnBurst(this.pos.clone().add(new THREE.Vector3(0, 1.2, 0)), 0x34e89e, 18, 7);
@@ -324,7 +432,7 @@ export class FreeCarveController {
       return;
     }
 
-    if (this.mode === 'paused' || this.mode === 'victory') {
+    if (this.mode === 'paused' || this.mode === 'victory' || this.mode === 'gameover') {
       this.audio.updateContinuous(0.1, false, false, false);
       if (this.mode === 'victory') {
         const bp = this.world.viaducts.beaconPos;
@@ -398,10 +506,25 @@ export class FreeCarveController {
 
     const left = this.keys.has('KeyA') || this.keys.has('ArrowLeft');
     const right = this.keys.has('KeyD') || this.keys.has('ArrowRight');
-    const steerInput = (left ? -1 : 0) + (right ? 1 : 0) || this.touchSteer;
-    const driftHeld = this.keys.has('ShiftLeft') || this.keys.has('ShiftRight') || (!this.airborne && this.keys.has('KeyS'));
+    let steerInput = (left ? -1 : 0) + (right ? 1 : 0) || this.touchSteer;
+    let driftHeld = this.keys.has('ShiftLeft') || this.keys.has('ShiftRight') || (!this.airborne && this.keys.has('KeyS'));
     const brakeHeld = !this.airborne && (this.keys.has('KeyS') || this.keys.has('ArrowDown')) && steerInput === 0;
-    const tuckHeld = !this.airborne && (this.keys.has('KeyW') || this.keys.has('ArrowUp'));
+    let tuckHeld = !this.airborne && (this.keys.has('KeyW') || this.keys.has('ArrowUp'));
+
+    // Optional cinematic autopilot (?autopilot=1) for recording smooth X gameplay trailers
+    if (this.autopilot) {
+      const fAhead = this.world.spline.sampleAtArcLength(this.currentS + 22);
+      const targetLat = Math.sin(this.currentS * 0.015) * 2.2;
+      const aimX = fAhead.pos.x + fAhead.right.x * targetLat;
+      const aimZ = fAhead.pos.z + fAhead.right.z * targetLat;
+      const desiredYaw = Math.atan2(-(aimX - this.pos.x), -(aimZ - this.pos.z));
+      let diff = desiredYaw - this.heading;
+      while (diff > Math.PI) diff -= Math.PI * 2;
+      while (diff < -Math.PI) diff += Math.PI * 2;
+      steerInput = THREE.MathUtils.clamp(-diff * 2.2, -1, 1);
+      driftHeld = Math.abs(diff) > 0.22;
+      tuckHeld = Math.abs(diff) < 0.14;
+    }
 
     this.steerVisual = THREE.MathUtils.lerp(this.steerVisual, steerInput, dt * 10);
 
@@ -411,7 +534,7 @@ export class FreeCarveController {
     this.drifting = !this.airborne && !this.fallingIntoChasm && driftHeld && Math.abs(steerInput) > 0.1 && this.speed > 13;
     if (this.drifting) {
       this.heading -= steerInput * 1.55 * steerScale * dt;
-      this.driftCharge = Math.min(2.2, this.driftCharge + dt);
+      this.driftCharge = Math.min(2.2, this.driftCharge + dt * this.gear.driftBonus);
       this.driftTier = this.driftCharge > 1.35 ? 2 : this.driftCharge > 0.55 ? 1 : 0;
       this.stokeFlame(dt * 9);
     } else {
@@ -454,10 +577,10 @@ export class FreeCarveController {
 
     const rideSpeedBonus = this.activeRide === 'rocket_sled' ? 12 : (this.activeRide === 'reindeer_mount' ? 4 : 0);
     const draftBonus = this.drafting ? 5.5 : 0;
-    const baseCruise = (tuckHeld ? 35 : (brakeHeld ? 13 : 26)) + rideSpeedBonus + draftBonus;
+    const baseCruise = ((tuckHeld ? 35 : (brakeHeld ? 13 : 26)) + rideSpeedBonus + draftBonus) * this.gear.speedBonus;
     const overdriveBonus = this.overdriveTimer > 0 ? 10 : 0;
     const minSpeed = this.boostTimer > 0 ? 38 : (14 + overdriveBonus + (this.activeRide === 'rocket_sled' ? 14 : 0));
-    const maxSpeed = this.activeRide === 'rocket_sled' ? 56 : 50;
+    const maxSpeed = (this.activeRide === 'rocket_sled' ? 56 : 50) * this.gear.speedBonus;
 
     this.speed += (downhillAccel + (baseCruise - this.speed) * 0.46) * dt;
     if (this.speed < minSpeed && !brakeHeld && !this.fallingIntoChasm) {
@@ -651,13 +774,20 @@ export class FreeCarveController {
       }
     }
 
-    // Lantern Flame drain & Overdrive countdown
+    // Lantern Flame drain & Overdrive countdown (hitting 0% = REAL GAME OVER!)
     if (this.overdriveTimer > 0) {
       this.overdriveTimer -= dt;
-      this.flame = Math.max(0, (this.overdriveTimer / 7.0) * 100);
-      if (this.overdriveTimer <= 0) this.flame = 55;
+      this.flame = Math.max(0, (this.overdriveTimer / this.gear.overdriveDur) * 100);
+      if (this.overdriveTimer <= 0) this.flame = 52;
     } else {
-      this.flame = Math.max(8, this.flame - dt * 2.4);
+      const baseDrain = (this.difficulty === 'hardcore' ? 4.6 : 3.3) * this.gear.flameDrainMult;
+      const blizzardDrain = this.currentAct === 3 ? 1.2 : 0;
+      this.flame = Math.max(0, this.flame - dt * (baseDrain + blizzardDrain));
+      if (this.flame <= 0) {
+        this.triggerGameOver('LANTERN EXTINGUISHED — FROZEN IN THE FJORD');
+        this.emitHud();
+        return;
+      }
     }
 
     // Collect Yule Bells
@@ -676,6 +806,7 @@ export class FreeCarveController {
       if (gate.triggered) continue;
       if (this.pos.distanceToSquared(gate.pos) < 12.5) {
         gate.triggered = true;
+        this.gatesHit++;
         this.bells += 3;
         this.stokeFlame(18);
         this.triggerBoost(1.65, gate.label, '#34e89e');
@@ -696,8 +827,8 @@ export class FreeCarveController {
       this.particles.spawnBurst(pickedRide.pos, 0xffd978, 18, 9);
     }
 
-    // AI Rival Couriers (Rank, Slipstream Drafting & Overtake Callouts!)
-    const rivalRes = this.rivals.update(dt, elapsed, this.pos, this.currentS, this.mode === 'playing');
+    // AI Rival Couriers (Rank, Slipstream Drafting, Overtake Callouts & Banter!)
+    const rivalRes = this.rivals.update(dt, elapsed, this.pos, this.currentS, this.mode === 'playing', this.difficulty);
     this.rank = rivalRes.rank;
     this.drafting = rivalRes.drafting;
     this.rivalProgress = rivalRes.rivalProgress;
@@ -713,6 +844,37 @@ export class FreeCarveController {
       this.stokeFlame(14);
       this.audio.playCleanLand();
       this.onPopup(`⚔ OVERTOOK ${rivalRes.overtakenName.toUpperCase()}!`, '#ffd978');
+      if (rivalRes.overtakenBanter) {
+        this.onStory('RIVAL BANTER', rivalRes.overtakenBanter);
+      }
+    }
+
+    // Personal Best Ghost Racer & sample recording
+    this.ghost.update(this.elapsedRun, this.mode === 'playing');
+    this.ghostRecordAccum += dt;
+    if (this.ghostRecordAccum >= 0.28) {
+      this.ghostRecordAccum = 0;
+      this.recordedGhost.push({
+        t: Number(this.elapsedRun.toFixed(2)),
+        s: Number(this.currentS.toFixed(1)),
+        lat: Number(finalSurf.lateral.toFixed(2)),
+        y: Number(this.pos.y.toFixed(2))
+      });
+    }
+
+    // Act III Avalanche Chase Finale (triggers in final ~520m!)
+    if (this.currentS > this.world.spline.totalLength - 540 && !this.avalanche.active) {
+      this.avalanche.triggerAt(this.currentS - 55);
+      this.camShake = Math.max(this.camShake, 0.55);
+      this.onStory('⚠ AVALANCHE UNLEASHED!', 'The glacier shelf collapsed behind you — DO NOT STALL! Outrun the wall of snow to the Beacon!');
+    }
+    if (this.avalanche.active) {
+      this.avalanche.update(dt, elapsed, this.difficulty);
+      if (this.avalanche.s >= this.currentS - 3.0) {
+        this.triggerGameOver('BURIED BY THE ACT III AVALANCHE');
+        this.emitHud();
+        return;
+      }
     }
 
     // Boids Arctic Reindeer Herds
@@ -745,6 +907,7 @@ export class FreeCarveController {
       this.audio.playFanfare();
       this.onPopup('★ GREAT YULE BEACON LIT! ★', '#34e89e');
       this.particles.spawnBurst(this.world.viaducts.beaconPos.clone().add(new THREE.Vector3(0, 26, 0)), 0xffd978, 36, 16);
+      this.reportRunEnd(true, 'GREAT YULE BEACON IGNITED');
     }
 
     // Update articulated Bram rig
@@ -803,6 +966,11 @@ export class FreeCarveController {
   }
 
   private rescueToSafeAnchor(): void {
+    this.lives--;
+    if (this.lives <= 0) {
+      this.triggerGameOver('FELL INTO THE GEIRANGERFJORD CHASM');
+      return;
+    }
     const safe = this.world.spline.frames[Math.max(0, this.lastSafeIdx)];
     const yOff = safe.isViaduct ? 0.12 : sampleTrailCrossSection(0, safe.halfWidth);
     this.pos.set(safe.pos.x, safe.pos.y + yOff + 0.6, safe.pos.z);
@@ -813,9 +981,10 @@ export class FreeCarveController {
     this.airTime = 0;
     this.fallingIntoChasm = false;
     this.shieldTimer = 2.0;
+    this.flame = Math.max(15, this.flame - 18);
     this.rescues++;
     this.audio.playRescue();
-    this.onPopup('🪝 ROPE-BELL RESCUE!', '#ffd978');
+    this.onPopup(`🪝 ROPE-BELL RESCUE! (${this.lives} ${this.lives === 1 ? 'LIFE' : 'LIVES'} LEFT)`, '#ffd978');
     this.particles.spawnBurst(this.pos, 0xffd978, 16, 7);
   }
 
@@ -843,6 +1012,7 @@ export class FreeCarveController {
   }
 
   private emitHud(): void {
+    const avalancheGapM = this.avalanche.active ? Math.max(0, Math.round(this.currentS - this.avalanche.s)) : null;
     this.onHud({
       mode: this.mode,
       speedKmh: Math.round(this.speed * 2.85),
@@ -851,6 +1021,8 @@ export class FreeCarveController {
       progress: Math.min(1, this.currentS / Math.max(1, this.world.spline.totalLength)),
       bells: this.bells,
       flame: Math.round(this.flame),
+      lives: this.lives,
+      maxLives: this.maxLives,
       driftTier: this.driftTier,
       overdrive: this.overdriveTimer > 0,
       cliffSkim: this.cliffSkim,
@@ -858,6 +1030,7 @@ export class FreeCarveController {
       rescues: this.rescues,
       cleanLandings: this.cleanLandings,
       crashes: this.crashes,
+      gatesHit: this.gatesHit,
       timeSec: this.elapsedRun,
       camView: this.camView,
       rank: this.rank,
@@ -869,6 +1042,9 @@ export class FreeCarveController {
       rideTimer: this.rideTimer,
       ridesUsed: this.ridesUsed,
       rivalsOvertaken: this.rivalsOvertaken,
+      avalancheGapM,
+      gameOverReason: this.gameOverReason,
+      difficulty: this.difficulty,
       rivalProgress: this.rivalProgress
     });
   }

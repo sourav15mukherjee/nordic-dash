@@ -70,6 +70,73 @@ html, body {
 .stat span { font-size: 0.62rem; text-transform: uppercase; letter-spacing: 0.13em; color: #9ecae8; font-weight: 800; }
 .stat strong { font-size: 1.38rem; font-weight: 900; color: #fff; font-variant-numeric: tabular-nums; line-height: 1.05; }
 .stat strong.gold { color: #ffd978; }
+.stat strong.lives { color: #ff6b7b; letter-spacing: 0.08em; }
+
+.avalanche-badge {
+  width: 248px; padding: 7px 12px; border-radius: 12px;
+  background: rgba(190, 26, 46, 0.86); border: 1px solid #ff9aa5;
+  font-size: 0.75rem; font-weight: 900; letter-spacing: 0.08em; color: #fff;
+  animation: pulseWarn 0.7s ease-in-out infinite alternate;
+}
+.avalanche-badge.hidden { display: none; }
+@keyframes pulseWarn {
+  from { transform: scale(1); box-shadow: 0 0 12px rgba(255, 60, 80, 0.45); }
+  to   { transform: scale(1.03); box-shadow: 0 0 24px rgba(255, 60, 80, 0.85); }
+}
+
+.career-bar {
+  display: inline-flex; flex-wrap: wrap; justify-content: center; gap: 14px;
+  margin-top: 10px; padding: 6px 16px; border-radius: 999px;
+  background: rgba(8, 19, 36, 0.72); border: 1px solid rgba(255, 217, 120, 0.34);
+  font-size: 0.78rem; color: #dceeff;
+}
+.career-bar strong { color: #ffd978; }
+
+.loadout-panel {
+  width: min(680px, 95vw);
+  background: rgba(8, 19, 36, 0.74); backdrop-filter: blur(14px);
+  border: 1px solid rgba(190, 232, 255, 0.24); border-radius: 16px;
+  padding: 10px 14px; display: flex; flex-direction: column; gap: 8px;
+}
+.loadout-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 8px; }
+.loadout-lbl { font-size: 0.74rem; font-weight: 900; text-transform: uppercase; letter-spacing: 0.1em; color: #9ecae8; }
+.diff-btn.active { background: rgba(255, 217, 120, 0.26); border-color: #ffd978; color: #ffd978; }
+
+.gear-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
+.gear-card {
+  cursor: pointer; text-align: left; font-family: inherit;
+  background: rgba(255, 255, 255, 0.06); border: 1px solid rgba(255, 255, 255, 0.18);
+  border-radius: 12px; padding: 8px 9px; color: #eaf4ff; transition: all 0.15s ease;
+}
+.gear-card:hover { border-color: #ffd978; background: rgba(255, 217, 120, 0.12); }
+.gear-card.equipped { border-color: #34e89e; background: rgba(52, 232, 158, 0.16); }
+.gear-card.locked { opacity: 0.62; }
+.gear-top { display: flex; justify-content: space-between; align-items: center; gap: 4px; font-size: 0.74rem; margin-bottom: 3px; }
+.gear-tag { font-size: 0.6rem; font-weight: 900; color: #ffd978; white-space: nowrap; }
+.gear-card.equipped .gear-tag { color: #34e89e; }
+.gear-desc { font-size: 0.66rem; color: #b9d7ee; line-height: 1.25; }
+
+.wide-card { width: min(520px, 94vw); }
+.goals-list { display: flex; flex-direction: column; gap: 8px; margin: 14px 0 18px; text-align: left; }
+.goal-item {
+  display: flex; justify-content: space-between; align-items: center; gap: 10px;
+  background: rgba(255, 255, 255, 0.05); border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 12px; padding: 9px 12px;
+}
+.goal-item.done { border-color: rgba(52, 232, 158, 0.45); background: rgba(52, 232, 158, 0.1); }
+.goal-desc { font-size: 0.74rem; color: #a9cbe6; }
+.goal-reward { font-size: 0.74rem; font-weight: 900; color: #ffd978; white-space: nowrap; }
+.goal-item.done .goal-reward { color: #34e89e; }
+
+.btn-stack { display: flex; flex-direction: column; gap: 8px; align-items: center; }
+.big-chip { width: 100%; padding: 10px 14px; font-size: 0.86rem; }
+.gameover-card { border-color: rgba(255, 94, 108, 0.55); }
+.danger-eyebrow { background: rgba(255, 72, 92, 0.22); border-color: rgba(255, 94, 108, 0.6); color: #ff9da7; }
+.stat-label { font-size: 0.65rem; color: #9ecae8; font-weight: 800; }
+.stat-val { font-size: 1.4rem; font-weight: 900; }
+.stat-val.gold { color: #ffd978; }
+.stat-val.green { color: #34e89e; }
+.new-goals { font-size: 0.8rem; font-weight: 900; color: #34e89e; margin: 8px 0 4px; }
 
 .meter-box {
   width: 248px;
@@ -193,5 +260,6 @@ html, body {
 
 @media (max-width: 640px) {
   .controls-bar { grid-template-columns: repeat(2, 1fr); }
+  .gear-grid { grid-template-columns: repeat(2, 1fr); }
   .meter-box { width: 195px; }
 }

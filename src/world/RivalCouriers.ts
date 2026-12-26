@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import type { DifficultyMode } from '../game/Progression';
 import { sampleTrailCrossSection, type TrailSpline } from './TrailSpline';
 
 export interface RivalCourier {
@@ -27,6 +28,7 @@ export interface RivalUpdateResult {
   rank: number;          // 1..4
   drafting: boolean;     // True when Bram is in a rival's slipstream
   overtakenName: string | null;
+  overtakenBanter: string | null;
   rivalProgress: { name: string; colorHex: string; progress: number }[];
 }
 
@@ -52,9 +54,9 @@ export class RivalCouriers {
         cloakColor: 0x2568a8,
         accentColor: 0xd9ecff,
         startS: 48,
-        baseSpeed: 24.8,
-        uphillSkill: 1.15,
-        plungeSkill: 0.95,
+        baseSpeed: 26.8,
+        uphillSkill: 1.18,
+        plungeSkill: 1.0,
         laneBias: -1.6
       },
       {
@@ -65,9 +67,9 @@ export class RivalCouriers {
         cloakColor: 0xa62626,
         accentColor: 0xffcf5c,
         startS: 88,
-        baseSpeed: 26.2,
-        uphillSkill: 0.85,
-        plungeSkill: 1.25,
+        baseSpeed: 28.4,
+        uphillSkill: 0.88,
+        plungeSkill: 1.28,
         laneBias: 0.8
       },
       {
@@ -78,9 +80,9 @@ export class RivalCouriers {
         cloakColor: 0x157a5b,
         accentColor: 0xffe074,
         startS: 132,
-        baseSpeed: 28.0,
-        uphillSkill: 1.08,
-        plungeSkill: 1.12,
+        baseSpeed: 30.2,
+        uphillSkill: 1.12,
+        plungeSkill: 1.18,
         laneBias: 2.3
       }
     ];
@@ -191,11 +193,26 @@ export class RivalCouriers {
     r.beaconSprite.position.y = 2.75 + Math.sin(elapsed * 4.5 + r.s * 0.1) * 0.12;
   }
 
-  update(dt: number, elapsed: number, playerPos: THREE.Vector3, playerS: number, active: boolean): RivalUpdateResult {
+  update(
+    dt: number,
+    elapsed: number,
+    playerPos: THREE.Vector3,
+    playerS: number,
+    active: boolean,
+    difficulty: DifficultyMode = 'story'
+  ): RivalUpdateResult {
     let rank = 1;
     let drafting = false;
     let overtakenName: string | null = null;
+    let overtakenBanter: string | null = null;
     const total = Math.max(1, this.spline.totalLength);
+    const diffMult = difficulty === 'hardcore' ? 1.11 : 1.0;
+
+    const banters: Record<string, string> = {
+      astrid: 'Astrid: "Nice carve, dwarf — let’s see if you hold that edge on the Viaducts!"',
+      torvald: 'Torvald: "Ha! Wait till the Glacier Plunge — my iron runners eat steep ice!"',
+      freya: 'Freya: "Impressive, Bram! Race me through the blizzard for the Solstice Crown!"'
+    };
 
     for (let i = 0; i < this.rivals.length; i++) {
       const r = this.rivals[i];
@@ -206,10 +223,10 @@ export class RivalCouriers {
         const slopeFactor = f.grade >= 0 ? f.grade * 26 * r.plungeSkill : f.grade * 22 / r.uphillSkill;
         const deltaS = playerS - r.s;
         let rubber = 0;
-        if (deltaS > 95) rubber = 4.2;        // Player way ahead -> rival pushes harder
-        else if (deltaS < -150) rubber = -3.8; // Rival way ahead -> eases off slightly
+        if (deltaS > 80) rubber = difficulty === 'hardcore' ? 6.0 : 4.5;
+        else if (deltaS < -160) rubber = difficulty === 'hardcore' ? -1.5 : -3.2;
 
-        const targetSpeed = THREE.MathUtils.clamp(r.baseSpeed + slopeFactor + rubber, 15, 42);
+        const targetSpeed = THREE.MathUtils.clamp(r.baseSpeed * diffMult + slopeFactor + rubber, 16, 46);
         r.speed = THREE.MathUtils.lerp(r.speed, targetSpeed, dt * 1.8);
         r.s = Math.min(total - 18, r.s + r.speed * dt);
 
@@ -241,6 +258,7 @@ export class RivalCouriers {
       } else if (!r.overtakenByPlayer && playerS > r.s + 3) {
         r.overtakenByPlayer = true;
         overtakenName = `${r.name} the ${r.title}`;
+        overtakenBanter = banters[r.id] ?? null;
       }
     }
 
@@ -248,6 +266,7 @@ export class RivalCouriers {
       rank,
       drafting,
       overtakenName,
+      overtakenBanter,
       rivalProgress: this.rivals.map((r) => ({
         name: r.name,
         colorHex: r.colorHex,
