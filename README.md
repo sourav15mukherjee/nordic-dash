@@ -1,28 +1,35 @@
-# ❄️ Nordic Dash — Yule Circle Runner
+# ❄️ Nordic Dash 2.0 — Fjord Descent
 
-A single-file **Three.js 3D endless runner** set in a sunlit-twilight Nordic Arctic Circle Christmas world. Sprint as **Bram the Yule Dwarf** through glowing pine villages, frozen fjords, Santa's workshop, and reindeer glades—and dare to hop onto wild transformative rides!
+An indie-grade **Modern Three.js 3D downhill adventure** starring **Bram the Yule Dwarf**, carving down a **real-world Geirangerfjord (Norway) DEM elevation heightmap** across sunlit chasms, **Dwarven Sky-Viaduct megastructures**, and 22,000+ wind-rippling tundra grass blades!
 
 ### 🎮 Play Live on GitHub Pages
-👉 **[Play Nordic Dash in your browser](https://sourav15mukherjee.github.io/nordic-dash/)**
+👉 **[Play Nordic Dash 2.0 in your browser](https://sourav15mukherjee.github.io/nordic-dash/)**
 
-![Bram the Yule Dwarf — Concept Art](assets/bram-concept.jpg)
+![Nordic Dash 2.0 — Dwarven Sky-Viaduct](media_asset/screenshot_03_viaduct_v2.png)
+
+*(Classic single-file v1 is preserved at [`legacy/v1-classic.html`](./legacy/v1-classic.html).)*
 
 ---
 
-## ✨ Highlights
-- **Single Self-Contained HTML File (`index.html`)** — zero build step, powered by Three.js + `EffectComposer` (`UnrealBloomPass`) + procedural `PMREMGenerator` IBL lighting.
-- **Organic 3D Nordic World** — continuous sculpted alpine mountain ridges, backlit polar-twilight sky with Aurora Borealis & volumetric god-rays, concave-roof Scandinavian log cabins with curling chimney smoke, drooping fluted pine trees, curved `LatheGeometry` Yule Bells, catenary fairy lights, and subtle horizon curvature.
-- **5 Transformative Rides (Risk vs. Reward):**
-  - 🛷 **Santa's Starlight Sleigh** *(Blessing · 2x)* — Aerial flight through golden Sky Star-Rings.
-  - 🦌 **Blitzen Express** *(Blessing · 2x)* — Armored Nordic reindeer that smashes through obstacles.
-  - 🛢️ **Runaway Ice-Barrel** *(Chaos · 4x)* — +50% speed surge & slippery ice-drift steering.
-  - 🎪 **Mischief Yule Unicycle** *(Chaos · 5x)* — Counter-steer sustained Arctic blizzard crosswinds.
-  - ⛄ **Giant Snowball Roller** *(Wildcard · 3x)* — Bouncy rhythm that flattens low barriers and grows larger.
-- **Yule Workshop & Quests** — Bank collected Yule Bells (`localStorage`) for permanent upgrades (*Bell Magnet*, *Longer Blessings*, *Second Wind*, *Nordic Lore*), unlock **4 Bram Outfits**, complete **Yule Quests**, and smash through your physical **3D Personal Best Arch** on the track!
-- **Soothing Procedural Web Audio** — Convolver-reverbed Nordic winter ambient pads + soft felt-piano soundtrack and gentle SFX (zero external audio files).
+## ✨ What's New in 2.0 (Milestone 1)
+- **Real-World Geirangerfjord (Norway) DEM Terrain** — 2×2 AWS Mapzen Terrarium elevation tiles mapped across a `2.6 km × 2.6 km` alpine valley with sheer cliff drop-offs and distant glowing fjord-shore cabin clusters.
+- **Photoscanned CC0 1K PBR + Real `.hdr` Sky** — Poly Haven `snowy_hillside` 1K HDRI + 5 complete 1K PBR texture sets (`snow_02`, `rock_face_03`, `gravel_road`, `medieval_blocks_05`, `bark_willow_02`) — total build `<14 MB`!
+- **Triplanar Cliff Shader & Valley Height-Fog** — Razor-sharp craggy vertical granite cliffs with zero UV stretching, seamless trail-to-snow splatting, diamond snow micro-sparkles, and sunlit fjord mist below.
+- **Dwarven Sky-Viaduct Megastructures** — 3 drivable arched stone bridges spanning open mountain gorges (rune portals, blazing hanging braziers, open cliff-skim gaps) + 3 colossal background vista viaducts + the **Great Yule Beacon** finish tower.
+- **22,000+ GPU-Instanced Grass Blades & 1,400+ Alpha-Cutout Spruce Trees** — Real dappled shadows slicing **true screen-space `GodRaysEffect`**, grounded by **`N8AOPostPass` contact shadows**.
+- **Free-Carve Physics & Dual Cameras** — Continuous carving (zero 3-lane snap), downhill slope acceleration, counter-steer **2-tier Drift Boost**, mid-air slope-matched **Clean Landings (+25%)**, **Lantern Flame / Cliff-Skimming** risk-reward loop, real gravity off-cliff drops with **Rope-Bell Rescue**, and toggleable **3rd-Person Chase Cam / 1st-Person GoPro POV (`V`)**.
 
 ## 🕹️ Controls
-- `←` / `→` or `A` / `D` (or swipe left/right): Switch lanes
-- `↑` / `W` / `Space` (or swipe up): Jump (140ms input-buffered)
-- `↓` / `S` (or swipe down): Slide under icicle beams / quick-drop mid-air
+- `A` / `D` or `←` / `→` *(or touch drag)*: Carve
+- `Shift` + Steer *(or `S` + Steer)*: Counter-Steer **Drift Boost** (Blue → Gold)
+- `Space`: Jump · `W` / `S` in mid-air: Pitch for **Clean Landing**
+- `V`: Toggle **3rd-Person Chase Cam / 1st-Person GoPro POV**
 - `P` / `Esc`: Pause
+
+## 🛠️ Local Development
+```bash
+npm install
+npm run fetch-assets   # Re-downloads DEM tiles, HDRI & PBR textures (~12.6 MB)
+npm run dev
+npm run build
+```

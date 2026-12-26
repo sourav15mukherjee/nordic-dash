@@ -1,0 +1,23 @@
+{
+  "name": "nordic-dash",
+  "version": "2.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Nordic Dash 2.0 — Real Geirangerfjord DEM terrain, Dwarven Sky-Viaducts, photoscanned PBR & free-carve downhill descent starring Bram the Yule Dwarf.",
+  "scripts": {
+    "dev": "vite",
+    "fetch-assets": "node scripts/fetch-real-assets.mjs",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview --host 127.0.0.1 --port 4174"
+  },
+  "dependencies": {
+    "n8ao": "^1.9.3",
+    "postprocessing": "^6.36.4",
+    "three": "^0.170.0"
+  },
+  "devDependencies": {
+    "@types/three": "^0.170.0",
+    "typescript": "^5.6.3",
+    "vite": "^6.0.3"
+  }
+}
