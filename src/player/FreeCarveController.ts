@@ -2,6 +2,9 @@ import * as THREE from 'three';
 import type { AudioEngine } from '../engine/AudioEngine';
 import type { ParticlePool } from '../engine/ParticlePool';
 import type { FjordWorld } from '../world/FjordWorld';
+import type { ReindeerHerds } from '../world/ReindeerHerds';
+import type { RidePickups, RideType } from '../world/RidePickups';
+import type { RivalCouriers } from '../world/RivalCouriers';
 import { hasViaductParapet, sampleTrailCrossSection } from '../world/TrailSpline';
 import type { BramRig } from './BramRig';
 
@@ -25,6 +28,16 @@ export interface HudSnapshot {
   crashes: number;
   timeSec: number;
   camView: CameraView;
+  rank: number;
+  drafting: boolean;
+  act: 1 | 2 | 3;
+  gradePct: number;
+  activeRide: RideType;
+  rideName: string;
+  rideTimer: number;
+  ridesUsed: number;
+  rivalsOvertaken: number;
+  rivalProgress: { name: string; colorHex: string; progress: number }[];
 }
 
 /**
@@ -64,6 +77,16 @@ export class FreeCarveController {
   public crashes = 0;
   public elapsedRun = 0;
   public currentS = 0;
+  public rank = 4;
+  public drafting = false;
+  public currentAct: 1 | 2 | 3 = 1;
+  public gradePct = 0;
+  public activeRide: RideType = 'none';
+  public rideName = '';
+  public rideTimer = 0;
+  public ridesUsed = 0;
+  public rivalsOvertaken = 0;
+  private rivalProgress: { name: string; colorHex: string; progress: number }[] = [];
 
   private nearestIdx = 0;
   private lastSafeIdx = 0;
@@ -77,14 +100,21 @@ export class FreeCarveController {
   private touchSteer = 0;
   private puffAccum = 0;
   private skimPopupCd = 0;
+  private crestLaunchCd = 0;
+  private draftPopupCd = 0;
+  private firedStory = new Set<string>();
 
   constructor(
     private world: FjordWorld,
     private bram: BramRig,
+    private rivals: RivalCouriers,
+    private herds: ReindeerHerds,
+    private rides: RidePickups,
     private camera: THREE.PerspectiveCamera,
     private particles: ParticlePool,
     private audio: AudioEngine,
     private onPopup: (text: string, color: string) => void,
+    private onStory: (actTitle: string, line: string) => void,
     private onHud: (snap: HudSnapshot) => void
   ) {
     this.camera.add(this.bram.fpRig);
@@ -195,9 +225,25 @@ export class FreeCarveController {
     this.cleanLandings = 0;
     this.crashes = 0;
     this.elapsedRun = 0;
+    this.rank = 4;
+    this.drafting = false;
+    this.currentAct = 1;
+    this.gradePct = 0;
+    this.activeRide = 'none';
+    this.rideName = '';
+    this.rideTimer = 0;
+    this.ridesUsed = 0;
+    this.rivalsOvertaken = 0;
+    this.crestLaunchCd = 0;
+    this.draftPopupCd = 0;
+    this.firedStory.clear();
 
     for (const b of this.world.props.bells) { b.collected = false; b.mesh.visible = true; }
     for (const o of this.world.props.obstacles) { o.smashed = false; o.mesh.visible = true; }
+    for (const g of this.world.props.boostGates) { g.triggered = false; }
+    this.rivals.reset();
+    this.herds.reset();
+    this.rides.reset();
     this.bram.root.position.copy(this.pos);
     this.bram.root.rotation.set(0, this.heading, 0);
   }
@@ -205,7 +251,8 @@ export class FreeCarveController {
   private doJump(): void {
     this.airborne = true;
     this.airTime = 0;
-    this.vy = 13.8 + this.speed * 0.12;
+    const mountBonus = this.activeRide === 'reindeer_mount' ? 1.35 : (this.activeRide === 'glider_cloak' ? 1.15 : 1.0);
+    this.vy = (13.8 + this.speed * 0.12) * mountBonus;
     this.jumpBuffer = 0;
     this.suspVel = 2.0;
     this.audio.playJump();
@@ -296,6 +343,20 @@ export class FreeCarveController {
     if (this.shieldTimer > 0) this.shieldTimer -= dt;
     if (this.boostTimer > 0) this.boostTimer -= dt;
     if (this.skimPopupCd > 0) this.skimPopupCd -= dt;
+    if (this.crestLaunchCd > 0) this.crestLaunchCd -= dt;
+    if (this.draftPopupCd > 0) this.draftPopupCd -= dt;
+
+    if (this.rideTimer > 0) {
+      this.rideTimer -= dt;
+      if (this.rideTimer <= 0) {
+        this.activeRide = 'none';
+        this.rideName = '';
+        this.onPopup('✦ BACK ON NORDIC SKIS', '#c8e4ff');
+      }
+    }
+
+    // 3-Act Story Chronicle Beats
+    this.checkStoryBeats();
 
     // Suspension spring-damper recovery
     const springF = -this.suspY * 140 - this.suspVel * 16;
@@ -344,11 +405,12 @@ export class FreeCarveController {
 
     this.steerVisual = THREE.MathUtils.lerp(this.steerVisual, steerInput, dt * 10);
 
-    // Carving & 2-Tier Counter-Steer Drift Boost
+    // Carving & 2-Tier Counter-Steer Drift Boost (Rocket Sled has wider, heavier steering!)
+    const steerScale = this.activeRide === 'rocket_sled' ? 0.78 : (this.activeRide === 'reindeer_mount' ? 1.12 : 1.0);
     const wasDrifting = this.drifting;
     this.drifting = !this.airborne && !this.fallingIntoChasm && driftHeld && Math.abs(steerInput) > 0.1 && this.speed > 13;
     if (this.drifting) {
-      this.heading -= steerInput * 1.55 * dt;
+      this.heading -= steerInput * 1.55 * steerScale * dt;
       this.driftCharge = Math.min(2.2, this.driftCharge + dt);
       this.driftTier = this.driftCharge > 1.35 ? 2 : this.driftCharge > 0.55 ? 1 : 0;
       this.stokeFlame(dt * 9);
@@ -359,7 +421,7 @@ export class FreeCarveController {
       }
       this.driftCharge = 0;
       this.driftTier = 0;
-      this.heading -= steerInput * 1.18 * dt;
+      this.heading -= steerInput * 1.18 * steerScale * dt;
     }
 
     const fwdX = -Math.sin(this.heading);
@@ -369,6 +431,8 @@ export class FreeCarveController {
     this.nearestIdx = surf.nearestFrameIndex;
     this.onViaduct = surf.isViaduct;
     this.currentS = surf.s;
+    this.currentAct = surf.act;
+    this.gradePct = Math.round(surf.grade * 100);
 
     // Smooth downhill curve flow assist on the trail
     if (surf.onTrail && !this.fallingIntoChasm) {
@@ -380,18 +444,26 @@ export class FreeCarveController {
       this.heading += yawDiff * Math.min(1, dt * (this.drifting ? 0.55 : 0.95));
     }
 
-    // Slope gravity acceleration
-    const slopeTanY = -(surf.normal.x * fwdX + surf.normal.z * fwdZ);
-    const downhillAccel = THREE.MathUtils.clamp(slopeTanY * 22.0, -10, 18);
-    const baseCruise = tuckHeld ? 35 : (brakeHeld ? 13 : 26);
-    const overdriveBonus = this.overdriveTimer > 0 ? 10 : 0;
-    const minSpeed = this.boostTimer > 0 ? 38 : (18 + overdriveBonus);
-
-    this.speed += (downhillAccel + (baseCruise - this.speed) * 0.52) * dt;
-    if (this.speed < minSpeed && !brakeHeld && !this.fallingIntoChasm) {
-      this.speed = THREE.MathUtils.lerp(this.speed, minSpeed, dt * 1.6);
+    // Authentic Alpine Slope-Momentum Physics (steep plunges accelerate, uphill crests drain!)
+    const slopeTanY = surf.grade; // + = downhill plunge, - = uphill climb
+    let downhillAccel = slopeTanY >= 0 ? slopeTanY * 42.0 : slopeTanY * 38.0;
+    if (slopeTanY < 0 && (this.activeRide === 'reindeer_mount' || this.activeRide === 'rocket_sled')) {
+      downhillAccel *= 0.12; // Reindeer & Rocket Sled power right up steep climbs!
     }
-    this.speed = THREE.MathUtils.clamp(this.speed, 10, 48);
+    downhillAccel = THREE.MathUtils.clamp(downhillAccel, -16, 24);
+
+    const rideSpeedBonus = this.activeRide === 'rocket_sled' ? 12 : (this.activeRide === 'reindeer_mount' ? 4 : 0);
+    const draftBonus = this.drafting ? 5.5 : 0;
+    const baseCruise = (tuckHeld ? 35 : (brakeHeld ? 13 : 26)) + rideSpeedBonus + draftBonus;
+    const overdriveBonus = this.overdriveTimer > 0 ? 10 : 0;
+    const minSpeed = this.boostTimer > 0 ? 38 : (14 + overdriveBonus + (this.activeRide === 'rocket_sled' ? 14 : 0));
+    const maxSpeed = this.activeRide === 'rocket_sled' ? 56 : 50;
+
+    this.speed += (downhillAccel + (baseCruise - this.speed) * 0.46) * dt;
+    if (this.speed < minSpeed && !brakeHeld && !this.fallingIntoChasm) {
+      this.speed = THREE.MathUtils.lerp(this.speed, minSpeed, dt * 1.4);
+    }
+    this.speed = THREE.MathUtils.clamp(this.speed, 10, maxSpeed);
 
     // Move horizontally
     const stepX = -Math.sin(this.heading) * this.speed * dt;
@@ -476,10 +548,25 @@ export class FreeCarveController {
       }
     }
 
-    // Grounded Spring-Damper vs. Real Airborne Freefall
+    // Natural Hilltop Crest Launch! (high speed over a convex ridge launches into real airtime!)
+    if (!this.airborne && !this.fallingIntoChasm && !finalSurf.isViaduct && this.crestLaunchCd <= 0) {
+      if (finalSurf.crestCurve > 0.055 && this.speed > 26) {
+        this.airborne = true;
+        this.airTime = 0;
+        this.crestLaunchCd = 2.4;
+        const gliderLift = this.activeRide === 'glider_cloak' ? 1.3 : 1.0;
+        this.vy = (8.8 + this.speed * 0.14) * gliderLift;
+        this.audio.playJump();
+        this.onPopup('⛰ CREST AIR!', '#88e8ff');
+      }
+    }
+
+    // Grounded Spring-Damper vs. Real Airborne Freefall (Para-Cloak Glider lowers gravity!)
     if (this.airborne || this.fallingIntoChasm) {
       this.airTime += dt;
-      this.vy -= 29.0 * dt;
+      const isGliding = this.activeRide === 'glider_cloak' && !this.fallingIntoChasm;
+      this.vy -= (isGliding ? 9.5 : 29.0) * dt;
+      if (isGliding && this.vy < -4.5) this.vy = -4.5;
       this.pos.y += this.vy * dt;
 
       if (this.keys.has('KeyW') || this.keys.has('ArrowUp')) this.pitch = Math.min(0.45, this.pitch + dt * 2.2);
@@ -524,11 +611,14 @@ export class FreeCarveController {
       const across = Math.abs(dx * obs.right.x + dz * obs.right.z);
       if (along < obs.halfLen + 0.45 && across < obs.halfWidth + 0.35) {
         if (obs.kind === 'log' && clearance > 0.58) continue; // Clean jump over fallen log!
-        if (this.overdriveTimer > 0 && obs.kind !== 'boulder') {
+        const canSmash =
+          (this.overdriveTimer > 0 || this.activeRide === 'rocket_sled' || this.activeRide === 'reindeer_mount') &&
+          obs.kind !== 'boulder';
+        if (canSmash) {
           obs.smashed = true; obs.mesh.visible = false;
           this.bells += 3; this.camShake = 0.25;
           this.audio.playBell(this.bells);
-          this.onPopup('✦ +3 OVERDRIVE SMASH!', '#34e89e');
+          this.onPopup(this.overdriveTimer > 0 ? '✦ +3 OVERDRIVE SMASH!' : '💥 +3 RIDE SMASH!', '#34e89e');
           this.particles.spawnBurst(obs.pos.clone().add(new THREE.Vector3(0, 0.8, 0)), 0x34e89e, 14, 7);
           continue;
         }
@@ -581,6 +671,62 @@ export class FreeCarveController {
       }
     }
 
+    // Risk-Reward Cliff-Edge Boost Gates
+    for (const gate of this.world.props.boostGates) {
+      if (gate.triggered) continue;
+      if (this.pos.distanceToSquared(gate.pos) < 12.5) {
+        gate.triggered = true;
+        this.bells += 3;
+        this.stokeFlame(18);
+        this.triggerBoost(1.65, gate.label, '#34e89e');
+        this.audio.playBell(this.bells);
+      }
+    }
+
+    // Risk-Reward Nordic Ride Pickups
+    const pickedRide = this.rides.update(elapsed, this.pos);
+    if (pickedRide) {
+      this.activeRide = pickedRide.type;
+      this.rideName = pickedRide.name;
+      this.rideTimer = pickedRide.duration;
+      this.ridesUsed++;
+      this.stokeFlame(16);
+      this.audio.playFanfare();
+      this.onPopup(`✦ ${pickedRide.name}: ${pickedRide.tagline}`, pickedRide.colorHex);
+      this.particles.spawnBurst(pickedRide.pos, 0xffd978, 18, 9);
+    }
+
+    // AI Rival Couriers (Rank, Slipstream Drafting & Overtake Callouts!)
+    const rivalRes = this.rivals.update(dt, elapsed, this.pos, this.currentS, this.mode === 'playing');
+    this.rank = rivalRes.rank;
+    this.drafting = rivalRes.drafting;
+    this.rivalProgress = rivalRes.rivalProgress;
+    if (this.drafting) {
+      this.stokeFlame(dt * 14);
+      if (this.draftPopupCd <= 0) {
+        this.draftPopupCd = 2.2;
+        this.onPopup('💨 SLIPSTREAM DRAFT!', '#7de2ff');
+      }
+    }
+    if (rivalRes.overtakenName) {
+      this.rivalsOvertaken++;
+      this.stokeFlame(14);
+      this.audio.playCleanLand();
+      this.onPopup(`⚔ OVERTOOK ${rivalRes.overtakenName.toUpperCase()}!`, '#ffd978');
+    }
+
+    // Boids Arctic Reindeer Herds
+    const herdRes = this.herds.update(dt, elapsed, this.pos, this.currentS, (x, z) => this.world.sampleTerrainHeight(x, z));
+    if (herdRes.grazed) {
+      this.stokeFlame(12);
+      this.bells += 2;
+      this.audio.playBell(this.bells);
+      this.onPopup('🦌 HERD WEAVE! +12 FLAME', '#ffd978');
+    }
+    if (herdRes.collided && this.activeRide !== 'reindeer_mount' && this.overdriveTimer <= 0) {
+      this.triggerCrash('BUMPED A REINDEER!');
+    }
+
     // Snow roostertail spray
     this.puffAccum += dt;
     const rate = this.drifting ? 0.03 : 0.072;
@@ -615,7 +761,8 @@ export class FreeCarveController {
       this.shieldTimer > 0,
       this.suspY,
       tuckHeld,
-      0
+      0,
+      this.activeRide
     );
 
     this.updateCamera(dt, fwdX, fwdZ);
@@ -672,6 +819,29 @@ export class FreeCarveController {
     this.particles.spawnBurst(this.pos, 0xffd978, 16, 7);
   }
 
+  private checkStoryBeats(): void {
+    const fire = (key: string, title: string, line: string) => {
+      if (this.firedStory.has(key)) return;
+      this.firedStory.add(key);
+      this.onStory(title, line);
+    };
+    if (this.currentS > 8) {
+      fire('act1', 'ACT I · SUNLIT TIMBERLINE', 'The Solstice Bell tolls soon! Outrun the rival couriers and relight the Great Yule Beacon.');
+    }
+    if (this.currentS > 720) {
+      fire('act2', 'ACT II · SHATTERED VIADUCTS', 'Twilight falls across the Dwarven sky-bridges. Skim the fjord rim & weave past wild reindeer herds!');
+    }
+    if (this.currentS > 1360) {
+      fire('plunge', 'THE GLACIER PLUNGE', 'Steep ice chute ahead! Carry every knot of speed into the Summit Ridge climb.');
+    }
+    if (this.currentS > 1680) {
+      fire('act3', 'ACT III · BLIZZARD SWITCHBACKS', 'The polar storm erupts! Freya is sprinting for the Beacon — hold your line under the aurora!');
+    }
+    if (this.currentS > this.world.spline.totalLength - 320) {
+      fire('final', 'FINAL SPRINT · GREAT YULE BEACON', '300 meters to the Beacon Plaza! Launch off the final Yule Crest to claim the Solstice Crown!');
+    }
+  }
+
   private emitHud(): void {
     this.onHud({
       mode: this.mode,
@@ -689,7 +859,17 @@ export class FreeCarveController {
       cleanLandings: this.cleanLandings,
       crashes: this.crashes,
       timeSec: this.elapsedRun,
-      camView: this.camView
+      camView: this.camView,
+      rank: this.rank,
+      drafting: this.drafting,
+      act: this.currentAct,
+      gradePct: this.gradePct,
+      activeRide: this.activeRide,
+      rideName: this.rideName,
+      rideTimer: this.rideTimer,
+      ridesUsed: this.ridesUsed,
+      rivalsOvertaken: this.rivalsOvertaken,
+      rivalProgress: this.rivalProgress
     });
   }
 }

@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { AssetManager } from '../engine/AssetManager';
+import { buildBramRideAttachments, type RideType } from '../world/RidePickups';
 
 /**
  * High-craft sculpted Bram the Yule Dwarf:
@@ -23,6 +24,7 @@ export class BramRig {
   private fpLanternLight: THREE.PointLight;
   private fpLanternCoreMat: THREE.MeshStandardMaterial;
   private shieldMesh: THREE.Mesh;
+  private rideMeshes: Record<Exclude<RideType, 'none'>, THREE.Group>;
 
   constructor() {
     // Procedural Nordic knit Fair Isle & teal embroidered tunic textures
@@ -266,6 +268,10 @@ export class BramRig {
 
     this.fpRig.add(rArmGroup, this.fpLanternPivot);
     this.fpRig.visible = false;
+
+    // Attachable 3D Ride Rigs (Iron Rocket Sled, Arctic Reindeer Mount, Para-Cloak Glider)
+    this.rideMeshes = buildBramRideAttachments();
+    this.bodyPivot.add(this.rideMeshes.rocket_sled, this.rideMeshes.reindeer_mount, this.rideMeshes.glider_cloak);
   }
 
   update(
@@ -279,8 +285,18 @@ export class BramRig {
     shieldActive: boolean,
     suspY = 0,
     tucking = false,
-    crashProgress = 0
+    crashProgress = 0,
+    activeRide: RideType = 'none'
   ): void {
+    this.rideMeshes.rocket_sled.visible = activeRide === 'rocket_sled';
+    this.rideMeshes.reindeer_mount.visible = activeRide === 'reindeer_mount';
+    this.rideMeshes.glider_cloak.visible = activeRide === 'glider_cloak';
+    if (activeRide === 'glider_cloak') {
+      this.rideMeshes.glider_cloak.rotation.z = -steerVisual * 0.18;
+      this.rideMeshes.glider_cloak.position.y = airborne ? 0.12 : -0.05;
+    } else if (activeRide === 'reindeer_mount') {
+      this.rideMeshes.reindeer_mount.position.y = Math.sin(t * 14) * 0.08;
+    }
     const freq = Math.max(3, speed * 0.44);
 
     // Secondary cloth/scarf wind motion

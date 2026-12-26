@@ -73,10 +73,10 @@ export class RendererPipeline {
     this.fillLight.position.set(-40, 26, 30);
     scene.add(this.fillLight);
 
-    // Anchored solar disc for occluded GodRaysEffect (un-tonemapped warm glow!)
+    // Anchored solar disc for occluded GodRaysEffect (depthWrite: false avoids N8AO dark ring!)
     this.sunMesh = new THREE.Mesh(
       new THREE.SphereGeometry(28, 20, 20),
-      new THREE.MeshBasicMaterial({ color: 0xfff0cc, fog: false, toneMapped: false })
+      new THREE.MeshBasicMaterial({ color: 0xfff0cc, fog: false, toneMapped: false, depthWrite: false })
     );
     scene.add(this.sunMesh);
 
@@ -111,6 +111,35 @@ export class RendererPipeline {
     const vignette = new VignetteEffect({ offset: 0.28, darkness: 0.42 });
     const toneMapping = new ToneMappingEffect({ mode: ToneMappingMode.ACES_FILMIC });
     this.composer.addPass(new EffectPass(camera, this.godRays, bloom, vignette, toneMapping));
+  }
+
+  /** Smoothly shifts polar lighting & atmosphere across Act 1 (Sunlit) -> Act 2 (Twilight) -> Act 3 (Blizzard Aurora) */
+  updateAtmosphere(progress: number, scene: THREE.Scene): void {
+    const fog = scene.fog as THREE.FogExp2 | null;
+    const t2 = THREE.MathUtils.smoothstep(progress, 0.28, 0.55); // Act 1 -> Act 2
+    const t3 = THREE.MathUtils.smoothstep(progress, 0.66, 0.88); // Act 2 -> Act 3
+
+    // Sun light warmth & intensity
+    const c1 = new THREE.Color(0xffe0b2);
+    const c2 = new THREE.Color(0xffb574);
+    const c3 = new THREE.Color(0x88c8ff);
+    this.sunLight.color.copy(c1).lerp(c2, t2).lerp(c3, t3);
+    this.sunLight.intensity = THREE.MathUtils.lerp(THREE.MathUtils.lerp(2.6, 2.0, t2), 1.35, t3);
+
+    // Hemisphere ambient shifts to cold aurora twilight in Act 3
+    const h1 = new THREE.Color(0xaad4ff);
+    const h2 = new THREE.Color(0x8ea8d6);
+    const h3 = new THREE.Color(0x4a7ea8);
+    this.hemiLight.color.copy(h1).lerp(h2, t2).lerp(h3, t3);
+    this.hemiLight.intensity = THREE.MathUtils.lerp(0.95, 0.72, t3);
+
+    if (fog) {
+      const f1 = new THREE.Color(0x88a4bd);
+      const f2 = new THREE.Color(0x6c7c96);
+      const f3 = new THREE.Color(0x3a526e);
+      fog.color.copy(f1).lerp(f2, t2).lerp(f3, t3);
+      fog.density = THREE.MathUtils.lerp(THREE.MathUtils.lerp(0.00078, 0.00095, t2), 0.00145, t3);
+    }
   }
 
   updateAnchors(playerPos: THREE.Vector3, cameraPos: THREE.Vector3): void {

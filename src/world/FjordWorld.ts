@@ -21,6 +21,9 @@ export interface SurfaceSample {
   right: THREE.Vector3;
   bank: number;
   localIdx: number;
+  grade: number;
+  crestCurve: number;
+  act: 1 | 2 | 3;
 }
 
 /**
@@ -37,7 +40,8 @@ export class FjordWorld {
   public readonly props: WorldProps;
   public readonly skyUniforms = {
     uTime: { value: 0 },
-    uAuroraBoost: { value: 1.0 }
+    uAuroraBoost: { value: 1.0 },
+    uStormTint: { value: 0.0 }
   };
 
   private readonly gridRes = 320;
@@ -56,20 +60,22 @@ export class FjordWorld {
       fragmentShader: `
         uniform float uTime;
         uniform float uAuroraBoost;
+        uniform float uStormTint;
         varying vec3 vPos;
         float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
         void main() {
           float h = clamp(vPos.y, 0.0, 1.0);
-          vec3 colHorizon = vec3(0.84, 0.67, 0.56);
-          vec3 colMid     = vec3(0.24, 0.37, 0.54);
-          vec3 colTop     = vec3(0.05, 0.11, 0.24);
+          vec3 colHorizon = mix(vec3(0.84, 0.67, 0.56), vec3(0.24, 0.36, 0.52), uStormTint);
+          vec3 colMid     = mix(vec3(0.24, 0.37, 0.54), vec3(0.08, 0.17, 0.32), uStormTint);
+          vec3 colTop     = mix(vec3(0.05, 0.11, 0.24), vec3(0.02, 0.05, 0.13), uStormTint);
           vec3 col = mix(colHorizon, colMid, smoothstep(0.0, 0.26, h));
           col = mix(col, colTop, smoothstep(0.22, 0.80, h));
 
           vec3 sunDir = normalize(vec3(0.46, 0.27, -0.85));
           float sd = max(0.0, dot(vPos, sunDir));
-          col += vec3(1.0, 0.80, 0.54) * pow(sd, 10.0) * 0.72;
-          col += vec3(1.0, 0.96, 0.88) * pow(sd, 140.0) * 1.4;
+          float sunFade = 1.0 - uStormTint * 0.65;
+          col += vec3(1.0, 0.80, 0.54) * pow(sd, 10.0) * 0.72 * sunFade;
+          col += vec3(1.0, 0.96, 0.88) * pow(sd, 140.0) * 1.4 * sunFade;
 
           vec2 starUV = floor(vPos.xz / (vPos.y + 0.18) * 95.0);
           float st = step(0.995, hash(starUV));
@@ -293,7 +299,10 @@ export class FjordWorld {
         tangent: f.tangent,
         right: f.right,
         bank: f.bank,
-        localIdx
+        localIdx,
+        grade: f.grade,
+        crestCurve: f.crestCurve,
+        act: f.act
       };
     }
 
@@ -322,7 +331,10 @@ export class FjordWorld {
         tangent: f.tangent,
         right: f.right,
         bank: f.bank,
-        localIdx
+        localIdx,
+        grade: f.grade,
+        crestCurve: f.crestCurve,
+        act: f.act
       };
     }
 
@@ -341,14 +353,18 @@ export class FjordWorld {
       tangent: f.tangent,
       right: f.right,
       bank: f.bank,
-      localIdx
+      localIdx,
+      grade: f.grade,
+      crestCurve: f.crestCurve,
+      act: f.act
     };
   }
 
-  update(dt: number, elapsed: number, playerPos: THREE.Vector3, auroraBoost = 1.0): void {
+  update(dt: number, elapsed: number, playerPos: THREE.Vector3, auroraBoost = 1.0, stormTint = 0.0): void {
     this.skyMesh.position.copy(playerPos);
     this.skyUniforms.uTime.value = elapsed;
     this.skyUniforms.uAuroraBoost.value = auroraBoost;
+    this.skyUniforms.uStormTint.value = stormTint;
     this.terrainUniforms.uTime.value = elapsed;
     this.props.grassUniforms.uTime.value = elapsed;
     this.props.grassUniforms.uPlayerPos.value.copy(playerPos);

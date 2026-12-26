@@ -13,6 +13,9 @@ export interface TrailFrame {
   viaductId: number;
   gorgeFactor: number; // 0 at abutments/trail, smooth cosine ramp to 1 in viaduct center
   cliffSide: -1 | 1;   // CONSTANT +1: right overlooks fjord chasm, left rises into mountains
+  grade: number;       // positive = downhill plunge, negative = uphill climb
+  crestCurve: number;  // positive = sharp convex hilltop crest (natural airtime launch!)
+  act: 1 | 2 | 3;      // 1: Sunlit Timberline, 2: Shattered Viaducts, 3: Blizzard Switchbacks
 }
 
 export interface ViaductSpan {
@@ -36,6 +39,9 @@ export interface InterpolatedFrame {
   viaductId: number;
   gorgeFactor: number;
   cliffSide: 1;
+  grade: number;
+  crestCurve: number;
+  act: 1 | 2 | 3;
 }
 
 export interface ClosestPointResult {
@@ -97,31 +103,38 @@ export class TrailSpline {
   public readonly numSamples = 720;
 
   constructor() {
+    // Dramatic real-mountain alpine elevation profile:
+    // Steep plunges (-14 to -18 deg), thrilling uphill crests (+6 to +9 deg),
+    // banked bowls, and lofty sky-viaducts across Geirangerfjord!
     const waypoints: THREE.Vector3[] = [
-      new THREE.Vector3(-520, 255,  980),
-      new THREE.Vector3(-460, 242,  800),
-      new THREE.Vector3(-370, 228,  630),
-      new THREE.Vector3(-290, 214,  460), // Viaduct 1
-      new THREE.Vector3(-220, 202,  290), // Viaduct 1
-      new THREE.Vector3(-190, 188,  110),
-      new THREE.Vector3(-230, 172,  -60),
-      new THREE.Vector3(-220, 156, -230),
-      new THREE.Vector3(-130, 142, -380), // Viaduct 2
-      new THREE.Vector3( -20, 130, -520), // Viaduct 2
-      new THREE.Vector3(  70, 114, -670),
-      new THREE.Vector3( 110,  98, -820), // Viaduct 3
-      new THREE.Vector3(  85,  84, -960), // Viaduct 3
-      new THREE.Vector3(  30,  68,-1080),
-      new THREE.Vector3( -20,  56,-1180)  // Great Yule Beacon
+      // ACT 1: Sunlit Timberline (0 - ~800m) — steep opening plunge + uphill sun-crest + bowl
+      new THREE.Vector3(-520, 296,  980),
+      new THREE.Vector3(-465, 254,  810), // Steep opening plunge (-42m!)
+      new THREE.Vector3(-375, 268,  645), // Thrilling uphill sun-crest (+14m climb!)
+      new THREE.Vector3(-295, 224,  475), // Fast drop-in -> Viaduct 1 entry
+      new THREE.Vector3(-225, 212,  300), // Viaduct 1 exit
+      // ACT 2: Shattered Viaducts & Glacier Chutes (~800 - ~1650m)
+      new THREE.Vector3(-190, 174,  125), // Steep drop-in after Viaduct 1 (-38m!)
+      new THREE.Vector3(-235, 189,  -45), // Blind kicker crest (+15m climb!)
+      new THREE.Vector3(-220, 146, -220), // Banked canyon plunge (-43m!)
+      new THREE.Vector3(-130, 140, -375), // Viaduct 2 entry
+      new THREE.Vector3( -20, 130, -520), // Viaduct 2 exit
+      new THREE.Vector3(  68,  94, -670), // Glacier Plunge (steepest chute, -36m!)
+      new THREE.Vector3( 112, 114, -820), // Summit Ridge Climb (+20m uphill test!) -> Viaduct 3 entry
+      // ACT 3: Blizzard Switchbacks & Great Yule Beacon (~1650 - ~2450m)
+      new THREE.Vector3(  85, 102, -960), // Viaduct 3 exit
+      new THREE.Vector3(  25,  68,-1085), // Blizzard Hairpin plunge (-34m!)
+      new THREE.Vector3( -12,  80,-1160), // Final Yule Crest Kicker (+12m!)
+      new THREE.Vector3( -28,  58,-1230)  // Great Yule Beacon Plaza
     ];
 
     this.curve = new THREE.CatmullRomCurve3(waypoints, false, 'centripetal', 0.5);
     this.totalLength = this.curve.getLength();
 
     const viaductRanges: [number, number][] = [
-      [0.20, 0.285],
-      [0.52, 0.605],
-      [0.75, 0.835]
+      [0.215, 0.295],
+      [0.515, 0.595],
+      [0.735, 0.815]
     ];
 
     const up = new THREE.Vector3(0, 1, 0);
@@ -138,11 +151,11 @@ export class TrailSpline {
       const right = new THREE.Vector3().crossVectors(tangent, up).normalize();
       if (right.lengthSq() < 0.001) right.set(1, 0, 0);
 
-      // Gentle banking on turns
+      // Expressive alpine bowl banking on curves
       const tPrev = i > 1 ? pts[i - 1].clone().sub(pts[i - 2]).normalize() : tangent;
       const tNext = i < this.numSamples - 2 ? pts[i + 2].clone().sub(pts[i + 1]).normalize() : tangent;
       const turnDot = tNext.clone().sub(tPrev).dot(right);
-      const bank = THREE.MathUtils.clamp(-turnDot * 1.15, -0.10, 0.10);
+      const bank = THREE.MathUtils.clamp(-turnDot * 1.65, -0.18, 0.18);
 
       let viaductId = -1;
       for (let v = 0; v < viaductRanges.length; v++) {
@@ -153,15 +166,17 @@ export class TrailSpline {
       }
       const isViaduct = viaductId >= 0;
 
-      // Subtle smooth rollers only on non-viaduct chutes
+      // Extra alpine rollers & rhythmic whoops on non-viaduct chutes
       if (!isViaduct) {
-        const crest1 = Math.exp(-Math.pow((t - 0.37) * 34, 2)) * 2.1;
-        const crest2 = Math.exp(-Math.pow((t - 0.67) * 38, 2)) * 2.2;
-        const crest3 = Math.exp(-Math.pow((t - 0.90) * 34, 2)) * 1.8;
-        pos.y += crest1 + crest2 + crest3;
+        const r1 = Math.exp(-Math.pow((t - 0.11) * 44, 2)) * 3.4;
+        const r2 = Math.exp(-Math.pow((t - 0.36) * 38, 2)) * 4.2;
+        const r3 = Math.exp(-Math.pow((t - 0.65) * 42, 2)) * 3.8;
+        const r4 = Math.exp(-Math.pow((t - 0.88) * 40, 2)) * 3.5;
+        pos.y += r1 + r2 + r3 + r4;
       }
 
       const halfWidth = isViaduct ? 5.2 : 6.1;
+      const act: 1 | 2 | 3 = t < 0.32 ? 1 : t < 0.72 ? 2 : 3;
 
       const normal = new THREE.Vector3().crossVectors(right, tangent).normalize();
       if (normal.y < 0) normal.negate();
@@ -178,11 +193,14 @@ export class TrailSpline {
         isViaduct,
         viaductId,
         gorgeFactor: 0,
-        cliffSide: 1 // CONSTANT across entire descent!
+        cliffSide: 1, // CONSTANT across entire descent!
+        grade: -tangent.y,
+        crestCurve: 0,
+        act
       });
     }
 
-    // Recompute exact smooth tangents & normals after adding crest rollers
+    // Recompute exact smooth tangents, normals, grade & convex crest curvature
     for (let i = 0; i < this.numSamples; i++) {
       const prev = this.frames[Math.max(0, i - 1)].pos;
       const next = this.frames[Math.min(this.numSamples - 1, i + 1)].pos;
@@ -193,6 +211,12 @@ export class TrailSpline {
       this.frames[i].tangent.copy(tan);
       this.frames[i].right.copy(right);
       this.frames[i].normal.copy(norm);
+      this.frames[i].grade = -tan.y;
+    }
+    for (let i = 2; i < this.numSamples - 2; i++) {
+      // Positive crestCurve means trail pitches sharply downward ahead (hilltop crest!)
+      const dy = this.frames[i - 2].tangent.y - this.frames[i + 2].tangent.y;
+      this.frames[i].crestCurve = Math.max(0, dy);
     }
 
     // Build ViaductSpan metadata & compute smooth cosine gorgeFactor ramps (35m abutments!)
@@ -239,6 +263,8 @@ export class TrailSpline {
     const halfWidth = a.halfWidth + (b.halfWidth - a.halfWidth) * alpha;
     const bank = a.bank + (b.bank - a.bank) * alpha;
     const gorgeFactor = a.gorgeFactor + (b.gorgeFactor - a.gorgeFactor) * alpha;
+    const grade = a.grade + (b.grade - a.grade) * alpha;
+    const crestCurve = a.crestCurve + (b.crestCurve - a.crestCurve) * alpha;
     const ref = alpha < 0.5 ? a : b;
 
     return {
@@ -253,7 +279,10 @@ export class TrailSpline {
       isViaduct: ref.isViaduct,
       viaductId: ref.viaductId,
       gorgeFactor,
-      cliffSide: 1
+      cliffSide: 1,
+      grade,
+      crestCurve,
+      act: ref.act
     };
   }
 

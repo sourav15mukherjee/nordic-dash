@@ -33,11 +33,21 @@ export interface TreeCollider {
   radius: number;
 }
 
+export interface BoostGate {
+  mesh: THREE.Group;
+  pos: THREE.Vector3;
+  tangent: THREE.Vector3;
+  right: THREE.Vector3;
+  triggered: boolean;
+  label: string;
+}
+
 export interface WorldProps {
   bells: CollectibleBell[];
   ramps: JumpRamp[];
   obstacles: TrailObstacle[];
   treeColliders: TreeCollider[];
+  boostGates: BoostGate[];
   grassUniforms: { uTime: { value: number }; uPlayerPos: { value: THREE.Vector3 } };
 }
 
@@ -365,15 +375,17 @@ export function buildFjordFoliageAndProps(
   boulders.instanceMatrix.needsUpdate = true;
   scene.add(boulders);
 
-  // --- Intentional Readable Trail Obstacles (spaced every ~55-70m, never blocking whole trail!) ---
+  // --- Intentional Readable Trail Obstacles (varying difficulty across Acts 1 -> 2 -> 3!) ---
   const obstacles: TrailObstacle[] = [];
   const logMat = new THREE.MeshStandardMaterial({ map: wood.map, normalMap: wood.normalMap, roughness: 0.9, color: 0x6f4d34 });
   const crateMat = new THREE.MeshStandardMaterial({ map: wood.map, roughness: 0.78, color: 0xa67442 });
   const snowCapMat = new THREE.MeshStandardMaterial({ color: 0xf0f6fc, roughness: 0.78 });
 
   let obsIdx = 0;
-  for (let s = 85; s < spline.totalLength - 90; s += 58) {
+  for (let s = 85; s < spline.totalLength - 85; ) {
     const f = spline.sampleAtArcLength(s);
+    const step = f.act === 1 ? 66 : f.act === 2 ? 50 : 39;
+    s += step;
     if (f.isViaduct) continue;
 
     const kindCycle: ('log' | 'boulder' | 'crate')[] = ['log', 'boulder', 'crate'];
@@ -481,5 +493,43 @@ export function buildFjordFoliageAndProps(
     }
   }
 
-  return { bells, ramps, obstacles, treeColliders, grassUniforms };
+  // Risk-Reward Cliff-Edge Boost Gates (high-risk outer fjord line -> huge speed & flame reward!)
+  const boostGates: BoostGate[] = [];
+  const gateRingMat = new THREE.MeshStandardMaterial({
+    color: 0x4ef5b8,
+    emissive: 0x1ee6a0,
+    emissiveIntensity: 2.2,
+    roughness: 0.3,
+    metalness: 0.4
+  });
+  const gatePostMat = new THREE.MeshStandardMaterial({ map: wood.map, roughness: 0.86, color: 0x5d432e });
+  const gateSpecs: { s: number; lat: number; label: string }[] = [
+    { s: 255, lat: 4.1, label: '⚡ CLIFF-LINE BOOST! +3 BELLS' },
+    { s: 690, lat: 4.0, label: '⚡ CREST RUSH! +3 BELLS' },
+    { s: 1090, lat: 4.1, label: '⚡ CANYON EDGE BOOST! +3 BELLS' },
+    { s: 1490, lat: 3.9, label: '⚡ GLACIER SURGE! +3 BELLS' },
+    { s: 1940, lat: 4.0, label: '⚡ BLIZZARD SHORTCUT! +3 BELLS' },
+    { s: 2210, lat: 3.7, label: '⚡ FINAL SPRINT BOOST! +3 BELLS' }
+  ];
+  for (const gs of gateSpecs) {
+    if (gs.s > spline.totalLength - 80) continue;
+    const f = spline.sampleAtArcLength(gs.s);
+    if (f.isViaduct) continue;
+    const gy = f.pos.y + (gs.lat / f.halfWidth) * f.bank * 1.4 + sampleTrailCrossSection(gs.lat, f.halfWidth);
+    const pos = new THREE.Vector3(f.pos.x + f.right.x * gs.lat, gy, f.pos.z + f.right.z * gs.lat);
+    const grp = new THREE.Group();
+    grp.position.copy(pos);
+    grp.lookAt(pos.clone().add(f.tangent));
+
+    const pL = new THREE.Mesh(new THREE.CylinderGeometry(0.14, 0.18, 3.2, 8), gatePostMat);
+    pL.position.set(-1.55, 1.6, 0);
+    const pR = pL.clone(); pR.position.x = 1.55;
+    const arch = new THREE.Mesh(new THREE.TorusGeometry(1.55, 0.13, 10, 22, Math.PI), gateRingMat);
+    arch.position.set(0, 2.2, 0);
+    grp.add(pL, pR, arch);
+    scene.add(grp);
+    boostGates.push({ mesh: grp, pos, tangent: f.tangent.clone(), right: f.right.clone(), triggered: false, label: gs.label });
+  }
+
+  return { bells, ramps, obstacles, treeColliders, boostGates, grassUniforms };
 }
